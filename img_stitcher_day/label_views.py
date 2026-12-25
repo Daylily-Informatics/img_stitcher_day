@@ -89,11 +89,34 @@ def _labels(image: np.ndarray) -> list[_Candidate]:
             y0, y1 = round(y/scale), min(ih, round((ly+lh+pad)/scale))
             native_cap = tuple(round(v/scale) for v in cap)
             candidates.append(_Candidate(native_cap, (x0, y0, x1-x0, y1-y0), color, score))
-    return candidates
+    # Some manufacturers repeat the cap color as a small symbol on the
+    # printed label. A nested symbol must not split an otherwise continuous
+    # turn. Distinct silhouettes and side-by-side caps stay ambiguous.
+    return [c for c in candidates if not any(
+        _printed_mark(c, parent) for parent in candidates if parent is not c)]
+
+
+def _printed_mark(candidate: _Candidate, parent: _Candidate) -> bool:
+    _, top, diameter, height = parent.cap
+    x, y, w, h = candidate.box
+    left, start, width, extent = parent.box
+    return (candidate.color == parent.color and candidate.cap[2] < .3 * diameter
+            and y >= top + .85 * height and y+h <= start+extent
+            and left <= x and x+w <= left+width)
 
 
 _HUE_TABLE = _hue(np.arange(256)).astype(np.uint8)
 _KERNEL = np.ones((5, 5), np.uint8)
+_STILL_MS = 125  # eight opportunities per second, independent of input fps
+_MAX_STILLS = 128
+_Samples = dict[int, tuple[float, LabelView]]
+
+
+def _same_observation(label: LabelView, full: View) -> bool:
+    x, y, w, h = label.source_box
+    a, b, width, height = full.source_box
+    return (label.index == full.index and a <= x+w/2 < a+width
+            and b <= y+h/2 < b+height)
 
 
 class LabelTrack:
@@ -103,8 +126,11 @@ class LabelTrack:
         self._last: _Candidate | None = None
         self._last_time = 0
         self._hits = 0
-        self._best: dict[int, tuple[float, LabelView]] = {}
-        self._longest: dict[int, tuple[float, LabelView]] = {}
+        self._best: _Samples = {}
+        self._longest: _Samples = {}
+        self._stills: _Samples = {}
+        self._longest_stills: _Samples = {}
+        self._interval = _STILL_MS
         self._longest_hits = 0
         self.outside = False
         self.box: Box | None = None
@@ -112,9 +138,27 @@ class LabelTrack:
     def _end(self):
         if self._hits > self._longest_hits:
             self._longest, self._longest_hits = self._best, self._hits
+            self._longest_stills = self._stills
         self._best = {}
+        self._stills = {}
+        self._interval = _STILL_MS
         self._hits = 0
         self._last = None
+
+    def _still_slot(self, time_ms: int) -> int:
+        # Coarsen the whole turn, retaining the sharper crop from each pair
+        # of adjacent intervals. A long turn must not evict its beginning.
+        slot = time_ms // self._interval
+        while len(self._stills) >= _MAX_STILLS and slot not in self._stills:
+            merged: _Samples = {}
+            for key, entry in self._stills.items():
+                pair = key // 2
+                if pair not in merged or entry[0] > merged[pair][0]:
+                    merged[pair] = entry
+            self._stills = merged
+            self._interval *= 2
+            slot //= 2
+        return slot
 
     def update(self, frame: Frame, guide: Box | None):
         found = _labels(frame.image)
@@ -147,31 +191,45 @@ class LabelTrack:
         # Keep temporal diversity as the tube turns. Side labels may share
         # none of the texture needed to align them to a panorama.
         slot = frame.time_ms // 1000
-        if slot in self._best and obj.score <= self._best[slot][0]:
+        still = self._still_slot(frame.time_ms)
+        keep_ocr = slot not in self._best or obj.score > self._best[slot][0]
+        keep_still = still not in self._stills or obj.score > self._stills[still][0]
+        if not (keep_ocr or keep_still):
             return
         left, top, width, height = obj.box
         view = LabelView(frame.index, frame.time_ms,
                          frame.image[top:top+height, left:left+width].copy(),
                          obj.box, (x-left, y-top, w, h), obj.color)
-        self._best[slot] = obj.score, view
-        if len(self._best) > 12:
-            del self._best[min(self._best, key=lambda i: self._best[i][0])]
+        # Both selectors may retain this same native-resolution crop.
+        if keep_still:
+            self._stills[still] = obj.score, view
+        if keep_ocr:
+            self._best[slot] = obj.score, view
+            if len(self._best) > 12:
+                del self._best[min(self._best, key=lambda i: self._best[i][0])]
 
-    def views(self, registered: list[View]) -> list[LabelView]:
+    def _selected(self, registered: list[View], *, dense: bool) -> list[LabelView]:
         # A registered subject and a partial track must not share observations
-        # unless the two were actually seen together at the same position.
+        # unless the two were actually seen together at the same position. Use
+        # the original OCR witnesses for both outputs, even on a long turn.
         if max(self._hits, self._longest_hits) < 3:
             return []
-        track = self._best if self._hits > self._longest_hits else self._longest
-        views = [entry[1] for _, entry in sorted(track.items())]
-        if registered:
-            for v in views:
-                x, y, w, h = v.source_box
-                for full in registered:
-                    a, b, width, height = full.source_box
-                    if (v.index == full.index and a <= x+w/2 < a+width
-                            and b <= y+h/2 < b+height):
-                        return views
+        if self._hits > self._longest_hits:
+            track, stills = self._best, self._stills
+        else:
+            track, stills = self._longest, self._longest_stills
+        if registered and not any(
+            _same_observation(v, full) for _, v in track.values() for full in registered
+        ):
             return []
-        return views
+        samples = stills if dense else track
+        return [entry[1] for _, entry in sorted(samples.items())]
+
+    def views(self, registered: list[View]) -> list[LabelView]:
+        """Up to twelve sharp one-second selections for OCR."""
+        return self._selected(registered, dense=False)
+
+    def stills(self, registered: list[View]) -> list[LabelView]:
+        """Chronological stitching candidates from the same single track as OCR."""
+        return self._selected(registered, dense=True)
 

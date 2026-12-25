@@ -460,8 +460,18 @@ class ReviewPane(QWidget):
         self.edit = _button("Record correction…", self._correct)
         self.edit.setEnabled(False)
         left, body = _card()
-        body.addWidget(_label("Source evidence", "lead"))
-        body.addWidget(self.choice)
+        self.partial = None if complete else result.metadata.get("partial_label")
+        if (self.partial is not None and "panorama" in result.images
+                and result.progress.seam and result.progress.coverage >= 1.0):
+            # A complete wrap can be waiting only on its marked-cap view.
+            self.partial = None
+        self.partial_names: dict[str, str] = {}
+        self.partial_links: dict[int, tuple[str, int]] = {}
+        if self.partial is None:
+            body.addWidget(_label("Source evidence", "lead"))
+            body.addWidget(self.choice)
+        else:
+            self._partial_header(body)
         body.addWidget(self.canvas, 1)
         body.addLayout(_row(_button("Fit", self.canvas.fit), self.focus,
                             _button("−", lambda: self.canvas.zoom(0.8)),
@@ -514,7 +524,7 @@ class ReviewPane(QWidget):
         controls.addWidget(self.location)
         if not complete:
             controls.addWidget(_label(result.reason or "Required views are missing.", "warning"))
-        if result.metadata.get("label_only_views"):
+        if self.partial is None and result.metadata.get("label_only_views"):
             controls.addWidget(_label(
                 "Partial label evidence available. Select a reading to see its source. "
                 "These views cannot establish fill or a complete turn.", "hint"))
@@ -550,6 +560,60 @@ class ReviewPane(QWidget):
         self.choice.currentIndexChanged.connect(self._show_source)
         self.table.currentCellChanged.connect(self._select)
         self._list_images([])
+
+    def _partial_header(self, body):
+        status = self.partial["status"]
+        heading = {
+            "stitched": "Partial flattened label",
+            "insufficient_overlap": "No label sections matched",
+            "insufficient_views": "Too few views to join the label",
+            "unavailable": "Flattened label unavailable",
+        }[status]
+        body.addWidget(_label(heading, "lead"))
+        detail = self.partial["reason"]
+        if status == "stitched":
+            detail += " Dark gaps are missing pixels. A partial label cannot complete the scan."
+        elif self.result.metadata.get("label_only_views"):
+            detail += " Inspect the individual label stills below."
+        body.addWidget(_label(detail, "warning"))
+        self.jump = _button("", self._jump_view)
+        self.jump.hide()
+        body.addLayout(_row(self.choice, self.jump))
+        for number, section in enumerate(self.partial["sections"], 1):
+            self.partial_names[section["image"]] = f"Flattened section {number}"
+            for n, source in enumerate(section["sources"], 1):
+                self.partial_names[source["image"]] = f"Section {number} • still {n}"
+        self.original_stills = [
+            key for key in self.result.metadata.get("label_only_views", [])
+            if key in self.result.images and key not in self.partial_names
+        ]
+        for n, key in enumerate(self.original_stills, 1):
+            self.partial_names[key] = f"Original label still {n}"
+
+    def _jump_view(self):
+        link = self.partial_links.get(self.choice.currentIndex())
+        if link is not None:
+            self.choice.setCurrentIndex(link[1])
+
+    def _add_partial_views(self):
+        # Keep the reconstruction's largest-first order. A source's box is in the
+        # original video frame, so it must not be drawn on the already cropped still.
+        self.partial_links.clear()
+        for number, section in enumerate(self.partial["sections"], 1):
+            key = section["image"]
+            section_index = self.choice.count()
+            self.choice.addItem(self.partial_names[key], (key, None))
+            for n, source in enumerate(section["sources"], 1):
+                index = self.choice.count()
+                name = f"Section {number} • still {n} • frame {source['frame']}"
+                if source["time_ms"] is not None:
+                    name += f" • {source['time_ms'] / 1000:.3f} s"
+                self.choice.addItem(name, (source["image"], None))
+                self.partial_links[index] = (f"Back to section {number}", section_index)
+                if n == 1:
+                    self.partial_links[section_index] = ("Show source stills", index)
+        for key in self.original_stills:
+            self.choice.addItem(self.partial_names[key], (key, None))
 
     def capture_failed(self, error: str):
         self.save_failure.setText(f"Automatic save failed. {error}\nChoose a folder to retry before leaving review.")
@@ -594,14 +658,17 @@ class ReviewPane(QWidget):
         for region in sources:
             if region.image not in self.result.images:
                 continue
-            name = region.image
+            name = self.partial_names.get(region.image, region.image)
             if region.frame is not None:
                 name += f" • frame {region.frame}"
             if region.time_ms is not None:
                 name += f" • {region.time_ms / 1000:.3f} s"
             self.choice.addItem(name, (region.image, region.box))
+        if self.partial is not None:
+            self._add_partial_views()
         for name in sorted(self.result.images, key=lambda key: (key != "panorama", key)):
-            self.choice.addItem(name, (name, None))
+            if name not in self.partial_names:
+                self.choice.addItem(name, (name, None))
         self.choice.blockSignals(False)
         if self.choice.count():
             self._show_source(0)
@@ -611,6 +678,11 @@ class ReviewPane(QWidget):
     def _show_source(self, index):
         if index < 0:
             return
+        if self.partial is not None:
+            link = self.partial_links.get(index)
+            self.jump.setVisible(link is not None)
+            if link is not None:
+                self.jump.setText(link[0])
         key, box = self.choice.itemData(index)
         self.canvas.show_image(self.result.images[key], box)
         self.focus.setEnabled(box is not None)

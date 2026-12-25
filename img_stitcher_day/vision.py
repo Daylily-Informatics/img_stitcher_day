@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from .label_views import LabelTrack
-from .models import Box, Frame, Image, Patch, Progress, Reconstruction, Region, View
+from .models import Box, Frame, Image, Patch, Progress, Reconstruction, Region, TubeStill, View
 
 _COLUMNS, _ROWS = 36, 12  # one cell spans 10 degrees and 1/12 of the sidewall
 
@@ -282,6 +282,7 @@ class Tracker:
         self._scores = np.zeros((_ROWS, _COLUMNS), np.float32)
         self._pieces: dict[tuple[int, int], _Piece] = {}
         self._views: dict[int, tuple[float, View]] = {}
+        self._stills: dict[int, tuple[float, TubeStill]] = {}
         self._labels = LabelTrack()
 
     def _progress(self, cue: str, box: Box | None = None) -> Progress:
@@ -398,12 +399,18 @@ class Tracker:
         # Retain the sharpest whole tube view per eighth turn, separately
         # from the unmodified pixels contributing to each panorama patch.
         view_slot = round(8 * x / self._width) % 8
+        still_slot = round(24 * x / self._width) % 24
         quality = float(np.mean(np.abs(edges))) * (1. - float(bad.mean()))
-        if view_slot not in self._views or quality > self._views[view_slot][0]:
+        for_ocr = view_slot not in self._views or quality > self._views[view_slot][0]
+        for_stitch = still_slot not in self._stills or quality > self._stills[still_slot][0]
+        if for_ocr or for_stitch:
             x0, y0, w, h = tube.box
-            view = View(frame.index, frame.time_ms, frame.image[y0:y0+h, x0:x0+w].copy(),
-                        tube.box)
-            self._views[view_slot] = (quality, view)
+            view = TubeStill(frame.index, frame.time_ms, frame.image[y0:y0+h, x0:x0+w].copy(),
+                             tube.box, tube.cx - x0, tube.slope, .5 * tube.diameter)
+            if for_ocr:
+                self._views[view_slot] = (quality, view)
+            if for_stitch:
+                self._stills[still_slot] = (quality, view)
         return blur, occluded
 
     def update(self, frame: Frame, *, guide: Box | None = None) -> Progress:
@@ -513,5 +520,10 @@ class Tracker:
             source = Region(key, (0, 0, w, h), piece.frame, piece.time_ms)
             patches.append(Patch((col*cw, row*ch, cw, ch), source, (piece.x, piece.y, w, h)))
         views = [v for _, v in self._views.values()]
-        return Reconstruction(self._panorama, views, patches, images, self._labels.views(views))
+        # Use one identity-bound sequence for a stitch. These geometries are
+        # estimated differently and must not be concatenated across tracks.
+        measured = sorted((v for _, v in self._stills.values()), key=lambda v: v.index)
+        labeled = self._labels.stills(views)
+        stills = measured if len(measured) >= len(labeled) else labeled
+        return Reconstruction(self._panorama, views, patches, images, self._labels.views(views), stills)
 

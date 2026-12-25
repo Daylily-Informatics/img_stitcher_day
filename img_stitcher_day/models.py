@@ -32,6 +32,14 @@ class View:
 
 
 @dataclass(frozen=True)
+class TubeStill(View):
+    """Native crop with the measured sidewall axis in crop coordinates."""
+    center: float
+    slope: float
+    radius: float
+
+
+@dataclass(frozen=True)
 class LabelView(View):
     """One visible cap and printed side. The base and liquid may be hidden."""
     cap_box: Box
@@ -92,4 +100,6 @@ class Reconstruction:
     patches: list[Patch]
     images: dict[str, Image]  # all patch source crops keyed by Region.image
     label_views: list[LabelView] = field(default_factory=list)
+    stills: list[TubeStill | LabelView] = field(default_factory=list)
+    partial_label: dict | None = None
 

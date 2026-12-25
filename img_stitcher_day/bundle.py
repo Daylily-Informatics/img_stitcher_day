@@ -70,8 +70,13 @@ def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[s
                     count += 1
                     if on_frame is not None:
                         on_frame(count)
+        selected = {"panorama", "cap"}
+        if context["partial_label"] is not None:
+            for section in context["partial_label"]["sections"]:
+                selected.add(section["image"])
+                selected.update(source["image"] for source in section["sources"])
         for name, image in images.items():
-            if mode == "evidence" or name in {"panorama", "cap"}:
+            if mode == "evidence" or name in selected:
                 _write_image(stage / f"{name}.png", image)
                 count += 1
         stage.rename(target)

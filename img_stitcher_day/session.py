@@ -13,6 +13,7 @@ import numpy as np
 
 from .bundle import CaptureReceipt, Result, _save_capture, timestamp
 from .estimates import estimate, validate_profile
+from .flatten import flatten_partial
 from .models import Box, Frame, Image, Observation, Progress, Reconstruction, Region
 from .reading import read_label
 from .sources import Recorder
@@ -193,7 +194,20 @@ class Session:
 
     def _reconstruct(self) -> Reconstruction:
         if self._reconstruction is None:
-            self._reconstruction = self._tracker.finish()
+            reconstruction = self._tracker.finish()
+            if self.state == "incomplete" and not (
+                    self._progress.seam and self._progress.coverage >= 1.):
+                # This is a separate visual result. It cannot close the seam,
+                # credit new angles, or qualify an incomplete scan for acceptance.
+                try:
+                    flatten_partial(reconstruction)
+                except (cv2.error, np.linalg.LinAlgError) as exc:
+                    reconstruction.partial_label = {
+                        "status": "unavailable", "sections": [],
+                        "reason": f"Still alignment failed ({type(exc).__name__}).",
+                    }
+            reconstruction.stills.clear()
+            self._reconstruction = reconstruction
         return self._reconstruction
 
     def save_capture(self, directory: Path, *, images: str,
@@ -203,9 +217,11 @@ class Session:
             raise RuntimeError("Stop a session with an available recording before saving.")
         if self._saved_capture is not None:
             raise RuntimeError(f"Capture already saved to {self._saved_capture.video.parent}")
+        reconstruction = self._reconstruct()
         self._saved_capture = _save_capture(
-            directory, self.attempt, self._recording, self._images(self._reconstruct()), images, on_frame,
+            directory, self.attempt, self._recording, self._images(reconstruction), images, on_frame,
             context={"attempt": self.attempt, "frames": self._count, "state": self.state,
+                     "partial_label": reconstruction.partial_label,
                      "reason": self._reason, "guide_changes": self._guide_changes,
                      "sidewall_fraction": self._progress.coverage, "frame_cues": self._cues},
         )
@@ -232,6 +248,8 @@ class Session:
     def _analyze(self, reconstruction: Reconstruction) -> Result:
         images = self._images(reconstruction)
         errors: dict[str, str] = {}
+        if reconstruction.partial_label and reconstruction.partial_label["status"] == "unavailable":
+            errors["partial_label"] = reconstruction.partial_label["reason"]
         observations = []
         labels = reconstruction.label_views
         if labels:
@@ -267,6 +285,7 @@ class Session:
             "views": {v.key: {"frame": v.index, "time_ms": v.time_ms, "box": v.source_box}
                       for v in (*reconstruction.views, *labels)},
             "label_only_views": [v.key for v in labels],
+            "partial_label": reconstruction.partial_label,
         }
         reason = self._reason
         if labels and not reconstruction.views and self.state == "incomplete":
