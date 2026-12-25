@@ -32,11 +32,12 @@ class Session:
     """
 
     def __init__(self, *, marked_cap: bool = False, retain_video: bool = False,
-                 profile: dict | None = None):
+                 review_recording: bool = False, profile: dict | None = None):
         validate_profile(profile)
         self._profile = deepcopy(profile)
         self._marked = marked_cap
         self._retain = retain_video
+        self._review_recording = review_recording
         self._tracker = Tracker()
         self._state = "new"
         self._reason = ""
@@ -63,6 +64,16 @@ class Session:
     @property
     def progress(self) -> Progress:
         return self._progress
+
+    @property
+    def frame_count(self) -> int:
+        """Frames submitted, including views with no readable sidewall."""
+        return self._count
+
+    @property
+    def elapsed_ms(self) -> int:
+        """Time between the first and most recent submitted frames."""
+        return self._last if self._count else 0
 
     def start(self, *, source: str = "frames", fps: float | None = None) -> None:
         if self._state != "new":
@@ -149,7 +160,7 @@ class Session:
         if self._recorder is not None:
             recorder, self._recorder = self._recorder, None
             recorder.close()
-        if not self._retain and self._scratch:
+        if not (self._retain or self._review_recording) and self._scratch:
             self._scratch.cleanup()
             self._scratch = self._recording = None
 
@@ -212,7 +223,7 @@ class Session:
         self._result = Result(
             self._attempt, self.state, self._reason, self._source, self._started,
             self.progress, images, observations, errors, reconstruction.patches,
-            metadata, self._recording,
+            metadata, self._recording, _include_recording=self._retain,
         )
         return self._result
 

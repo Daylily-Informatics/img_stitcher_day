@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from fractions import Fraction
 from pathlib import Path
@@ -34,9 +35,19 @@ class Source:
         if camera is not None:
             if type(camera) is not int or camera < 0:
                 raise ValueError("Camera index must be a non-negative integer.")
-            device = cv2.VideoCapture(camera)
+            if sys.platform == "darwin":
+                # Use the macOS camera backend and its native privacy prompt.
+                device = cv2.VideoCapture(camera, cv2.CAP_AVFOUNDATION)
+            else:
+                device = cv2.VideoCapture(camera)
             if not device.isOpened():
                 device.release()
+                if sys.platform == "darwin":
+                    raise OSError(
+                        f"Camera {camera} could not open. Check the index and allow the "
+                        "launching app to use the camera in System Settings → Privacy & "
+                        "Security → Camera. Reopen the app after granting access."
+                    )
                 raise OSError(f"Camera {camera} could not open. Check the index and camera permission.")
             self._device = device
             rate = device.get(cv2.CAP_PROP_FPS)

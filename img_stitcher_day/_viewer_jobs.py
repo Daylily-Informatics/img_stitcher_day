@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from threading import Event, Lock
 
@@ -12,6 +13,8 @@ from .estimates import validate_profile
 from .models import Image, Progress
 from .session import Result, Session, inspect_photo
 from .sources import Source, load_photo
+
+PreviewFrame = tuple[Image, Progress | None, bool, int, int]
 
 
 class CaptureJob(QThread):
@@ -26,6 +29,8 @@ class CaptureJob(QThread):
         self.marked = marked
         self.retain = retain
         self.profile = profile
+        self._calibration: dict | None = None
+        self._mac_camera: Source | None = None
         self.record_requested = Event()
         self.stop_requested = Event()
         self.discard_requested = Event()
@@ -35,7 +40,7 @@ class CaptureJob(QThread):
         self.result: Result | None = None
         self.error = ""
         self._lock = Lock()
-        self._latest: tuple[Image, Progress | None, bool] | None = None
+        self._latest: PreviewFrame | None = None
 
     def stop_capture(self, discard: bool):
         if discard:
@@ -47,15 +52,17 @@ class CaptureJob(QThread):
         self.still = still
         self.top_requested.set()
 
-    def take_preview(self) -> tuple[Image, Progress | None, bool] | None:
+    def take_preview(self) -> PreviewFrame | None:
         # A single slot prevents video frames piling up behind a busy GUI.
         with self._lock:
             item, self._latest = self._latest, None
             return item
 
     def _publish(self, image: Image, progress: Progress | None = None, top: bool = False):
+        count = self.session.frame_count if self.session else 0
+        elapsed = self.session.elapsed_ms if self.session else 0
         with self._lock:
-            self._latest = image, progress, top
+            self._latest = image, progress, top, count, elapsed
 
     def _cap_from_still(self):
         assert self.session is not None
@@ -76,19 +83,32 @@ class CaptureJob(QThread):
             cue = status.cue
             self._publish(image, status, True)
 
-    def _collect(self):
-        profile = None
+    def prepare(self):
+        """Run on the GUI thread before transferring capture to the worker."""
         if self.profile is not None:
             profile = json.loads(self.profile.read_text(encoding="utf-8"))
             if not isinstance(profile, dict):
                 raise ValueError("The selected tube profile must be a JSON object.")
             validate_profile(profile)
+            self._calibration = profile
+        if self.camera is not None and sys.platform == "darwin":
+            # OpenCV can only run the AVFoundation permission dialog on the
+            # main run loop. The worker owns all subsequent reads and release.
+            self._mac_camera = Source(camera=self.camera)
+
+    def _collect(self):
+        profile = self._calibration
         if self.photo is not None:
             self.stage_changed.emit("analysis", "Reading the visible side only.")
             self.result = inspect_photo(load_photo(self.photo), profile=profile)
             return
         live = self.camera is not None
-        source = Source(camera=self.camera) if live else Source(video=self.video)
+        if live and sys.platform == "darwin":
+            if self._mac_camera is None:
+                raise RuntimeError("Open the camera from the main window before capturing.")
+            source, self._mac_camera = self._mac_camera, None
+        else:
+            source = Source(camera=self.camera, video=self.video)
         try:
             if live:
                 self.stage_changed.emit("preview", "Center one upright tube. Keep the cap and base in view.")
@@ -113,9 +133,8 @@ class CaptureJob(QThread):
                         self._publish(frame)
                         continue
                     self.session = Session(marked_cap=self.marked, retain_video=self.retain,
-                                           profile=profile)
+                                           review_recording=live, profile=profile)
                     self.session.start(source="camera" if live else "file", fps=source.fps)
-                    self.stage_changed.emit("recording", "Rotate slowly. Hold the tube near its ends.")
                 if self.session.state == "awaiting_cap":
                     if not self.top_requested.is_set():
                         self._publish(frame, top=True)
@@ -125,6 +144,8 @@ class CaptureJob(QThread):
                     self._publish(frame, status, True)
                 else:
                     status = self.session.submit(frame, time_ms)
+                    if self.session.frame_count == 1:
+                        self.stage_changed.emit("recording", status.cue)
                     self._publish(frame, status)
                 if self.session.state == "awaiting_cap":
                     if not live:

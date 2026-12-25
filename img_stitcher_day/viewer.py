@@ -115,8 +115,13 @@ class CapturePane(QWidget):
         image, left = _card()
         self.preview = Preview()
         self.strip = WrapPreview()
+        self.recording = _label("", "lead", False)
+        self.recording.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.recording.setStyleSheet(
+            "color: #9c221c; background: #fff0ee; padding: 7px; border-radius: 5px;")
         self.progress = _label("Readable sidewall", "lead")
         self.gaps = _label("", "hint")
+        left.addWidget(self.recording)
         left.addWidget(self.preview, 1)
         left.addWidget(self.progress)
         left.addWidget(self.strip)
@@ -138,11 +143,12 @@ class CapturePane(QWidget):
             "For a recorded mobile video, select the file instead.", "hint"))
         self.marked = QCheckBox("The cap has markings")
         self.marked.setToolTip("Require a separate, readable top view of this same tube.")
-        self.retain = QCheckBox("Keep recording with export")
+        self.retain = QCheckBox("Include video in export")
         config.addWidget(self.marked)
         config.addWidget(self.retain)
         config.addWidget(_label(
-            "Video stays temporary by default. Original files on disk are unchanged.", "hint"))
+            "Camera clips stay temporary until export. You can change this choice in review. "
+            "Source files on disk stay unchanged.", "hint"))
         self.profile_name = _label("No calibration profile selected", "hint")
         self.clear_profile = _button("Clear", self._clear_profile)
         self.clear_profile.setEnabled(False)
@@ -151,6 +157,8 @@ class CapturePane(QWidget):
         right.addWidget(self.settings)
         self.cue = _label("", "lead")
         right.addWidget(self.cue)
+        self.record_help = _label("", "hint")
+        right.addWidget(self.record_help)
         self.confirm = QCheckBox("Same tube, top markings in focus")
         right.addWidget(self.confirm)
         self.open = _button("Open camera preview", self._open, "go")
@@ -160,17 +168,18 @@ class CapturePane(QWidget):
         self.record = _button("Start recording", self._record, "go")
         self.top = _button("Capture top", self._top, "go")
         self.confirm.toggled.connect(self.top.setEnabled)
-        self.stop = _button("Stop early", self._stop, "stop")
+        self.stop = _button("Stop and review", self._stop, "stop")
         self.cancel = _button("Cancel and discard", self._cancel)
-        right.addStretch(1)
         for widget in (self.open, self.file, self.photo, self.record, self.top, self.stop, self.cancel):
             right.addWidget(widget)
+        right.addStretch(1)
         _split(self, image, panel, [735, 350])
         self.reset()
 
     def reset(self):
         self.preview.reset()
         self.strip.clear()
+        self.count = self.elapsed_ms = 0
         self.progress.setText("Readable sidewall  0%")
         self.gaps.setText("Amber marks missing areas. Keep rotating until every gap closes.")
         self.set_stage("idle", "Use a plain, contrasting background. Fill about 55–90% of the "
@@ -227,12 +236,15 @@ class CapturePane(QWidget):
 
     def set_stage(self, stage, cue):
         self.stage = stage
+        camera = self.owner.job is not None and self.owner.job.camera is not None
         self.owner.state.setText({
             "idle": "Ready", "opening": "Opening source", "preview": "Preview only",
-            "recording": "Reading video" if self.owner.job and self.owner.job.video else "Recording",
-            "top": "Cap view", "still": "Cap photo", "analysis": "Analyzing",
+            "recording": "Starting recording" if camera else "Reading video",
+            "top": "Paused for cap", "still": "Cap photo", "analysis": "Analyzing",
             "closing": "Discarding", "stopping": "Stopping",
         }[stage])
+        self._update_recording(camera)
+        self.settings.setVisible(stage == "idle")
         self.settings.setEnabled(stage == "idle")
         self.open.setVisible(stage == "idle")
         self.file.setVisible(stage == "idle")
@@ -249,12 +261,37 @@ class CapturePane(QWidget):
         if stage == "top":
             cue += " Keep the same tube in frame during the turn."
         self.cue.setText(cue)
+        help_text = ""
+        if stage == "preview":
+            help_text = "Choose Start recording to begin saving camera frames."
+        elif camera and stage in {"recording", "top"}:
+            help_text = (
+                "Sidewall coverage measures the tube scan. You can stop and review "
+                "even at 0%. Select Include video in export during review to keep the "
+                "clip. Cancel discards it."
+            )
+        self.record_help.setText(help_text)
+        self.record_help.setVisible(bool(help_text))
+
+    @staticmethod
+    def elapsed(ms: int) -> str:
+        minutes, seconds = divmod(ms // 1000, 60)
+        return f"{minutes:02d}:{seconds:02d}.{ms % 1000 // 100}"
+
+    def _update_recording(self, camera):
+        active = camera and self.stage == "recording" and self.count > 0
+        self.recording.setVisible(active)
+        if active:
+            self.owner.state.setText("Recording")
+            self.recording.setText(
+                f"● REC     {self.elapsed(self.elapsed_ms)}     {self.count:,} frames")
 
     def refresh(self):
         latest = self.owner.job.take_preview()
         if latest is None:
             return
-        image, status, top = latest
+        image, status, top, self.count, self.elapsed_ms = latest
+        self._update_recording(self.owner.job.camera is not None and not top)
         self.preview.show_frame(image, status.box if status else None, top)
         if status is None or top:
             return
@@ -289,7 +326,7 @@ class ReviewPane(QWidget):
         self.canvas = Evidence()
         self.focus = _button("Show region", self.canvas.focus_region)
         self.focus.setEnabled(False)
-        self.save = _button("Accept and export…" if complete else "Export incomplete…",
+        self.save = _button("Accept and export…" if complete else "Export incomplete scan…",
                             owner.export, "go")
         self.edit = _button("Record correction…", self._correct)
         self.edit.setEnabled(False)
@@ -303,7 +340,28 @@ class ReviewPane(QWidget):
         body.addWidget(_label("Drag to pan. Scroll to zoom. Highlighted boxes mark source pixels.", "hint"))
 
         right, controls = _card()
-        controls.addWidget(_label("Review readings" if complete else "Incomplete capture", "lead"))
+        controls.addWidget(_label("Tube scan complete" if complete else "Tube scan incomplete", "lead"))
+        self.retain = QCheckBox("Include video in export")
+        if result.has_recording:
+            count = result.metadata.get("frames")
+            elapsed_ms = result.metadata.get("last_elapsed_ms")
+            parts = ["Recording available"]
+            if elapsed_ms is not None:
+                parts.append(CapturePane.elapsed(elapsed_ms))
+            if count is not None:
+                parts.append(f"{count:,} frames")
+            controls.addWidget(_label("   •   ".join(parts), "state"))
+            self.retain.setChecked(result.include_recording)
+            self.retain.toggled.connect(result.set_include_recording)
+        controls.addWidget(self.retain)
+        self.retain.setVisible(result.has_recording)
+        controls.addWidget(self.save)
+        controls.addLayout(_row(_button("Retake", owner.retake),
+                                _button("Discard", owner.discard)))
+        self.location = _label("", "hint")
+        self.location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.location.hide()
+        controls.addWidget(self.location)
         if not complete:
             controls.addWidget(_label(result.reason or "Required views are missing.", "warning"))
         if result.errors:
@@ -334,12 +392,6 @@ class ReviewPane(QWidget):
         self.details.setPlainText("Select a field to inspect its source." if readings else "No readings returned.")
         controls.addWidget(self.details)
         controls.addWidget(self.edit)
-        controls.addWidget(self.save)
-        controls.addLayout(_row(_button("Retake", owner.retake),
-                                _button("Discard", owner.discard)))
-        self.location = _label("", "hint")
-        self.location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        controls.addWidget(self.location)
         _split(self, left, right, [650, 435])
         self.choice.currentIndexChanged.connect(self._show_source)
         self.table.currentCellChanged.connect(self._select)
@@ -461,6 +513,12 @@ class Window(QMainWindow):
         self.job = CaptureJob(camera, video, self.capture.marked.isChecked(),
                               self.capture.retain.isChecked(), self.capture.profile, photo)
         self.capture.set_stage("opening", "Opening your selected source…")
+        try:
+            self.job.prepare()
+        except Exception as exc:
+            self.job.error = str(exc) or type(exc).__name__
+            self._finished()
+            return
         self.job.stage_changed.connect(self._stage_changed)
         self.job.finished.connect(self._finished)
         self.timer.start(33)
@@ -513,7 +571,15 @@ class Window(QMainWindow):
             self.state.setText("Accepted" if self.job.result.state == "complete" else "Saved incomplete")
             self.review.save.setEnabled(False)
             self.review.edit.setEnabled(False)
-            self.review.location.setText(f"Saved to {self.writer.path}")
+            self.review.retain.setEnabled(False)
+            destination = self.writer.path.absolute()
+            if self.review.retain.isChecked():
+                message = f"Video saved to {destination / 'capture.mp4'}"
+            else:
+                message = f"Saved to {destination}\nNo video included in this export."
+            self.review.location.setText(message)
+            self.review.location.setToolTip(message)
+            self.review.location.show()
         self.writer.deleteLater()
         self.writer = None
         if self.closing:

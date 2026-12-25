@@ -31,6 +31,7 @@ class Result:
     patches: list[Patch]
     metadata: dict
     _video: Path | None = field(default=None, repr=False)
+    _include_recording: bool = field(default=False, repr=False)
     corrections: dict[int, str] = field(default_factory=dict, init=False)
     _history: list[dict] = field(default_factory=list, init=False)
     _accepted: bool = field(default=False, init=False)
@@ -41,6 +42,23 @@ class Result:
             raise RuntimeError("This attempt was discarded.")
         if self._accepted:
             raise RuntimeError("This result was already accepted.")
+
+    @property
+    def has_recording(self) -> bool:
+        return self._video is not None and not self._discarded
+
+    @property
+    def include_recording(self) -> bool:
+        return self.has_recording and self._include_recording
+
+    def set_include_recording(self, include: bool) -> None:
+        """Choose whether to keep the temporary recording in the next export."""
+        self._reviewable()
+        if type(include) is not bool:
+            raise TypeError("Select or clear the recording option.")
+        if include and not self.has_recording:
+            raise ValueError("There is no recording to include.")
+        self._include_recording = include
 
     def correct(self, index: int, value: str) -> None:
         self._reviewable()
@@ -68,7 +86,7 @@ class Result:
                 **self.metadata,
             },
             "images": {key: key + ".png" for key in self.images},
-            "recording": "capture.mp4" if self._video is not None else None,
+            "recording": "capture.mp4" if self.include_recording else None,
             "patches": [asdict(p) for p in self.patches],
             "observations": [asdict(o) for o in self.observations],
             "analysis_errors": dict(self.errors),
@@ -104,8 +122,8 @@ class Result:
                     raise ValueError("Invalid evidence image key.")
                 if not cv2.imwrite(str(stage / manifest["images"][key]), image):
                     raise OSError("Cannot save an evidence image.")
-            if self._video is not None:
-                shutil.copyfile(self._video, stage / "capture.mp4")
+            if manifest["recording"] is not None:
+                shutil.copyfile(self._video, stage / manifest["recording"])
             (stage / "result.json").write_text(
                 json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                 encoding="utf-8",
