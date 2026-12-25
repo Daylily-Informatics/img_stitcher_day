@@ -12,6 +12,7 @@ from itertools import product
 import cv2
 import numpy as np
 
+from .label_views import LabelTrack
 from .models import Box, Frame, Image, Patch, Progress, Reconstruction, Region, View
 
 _COLUMNS, _ROWS = 36, 12  # one cell spans 10 degrees and 1/12 of the sidewall
@@ -281,6 +282,7 @@ class Tracker:
         self._scores = np.zeros((_ROWS, _COLUMNS), np.float32)
         self._pieces: dict[tuple[int, int], _Piece] = {}
         self._views: dict[int, tuple[float, View]] = {}
+        self._labels = LabelTrack()
 
     def _progress(self, cue: str, box: Box | None = None) -> Progress:
         covered = self._scores > 0
@@ -295,6 +297,11 @@ class Tracker:
 
     def _pause(self, cue: str, box: Box | None = None) -> Progress:
         self._paused = self._pose is not None
+        if self._pose is None and self._labels.outside:
+            cue = "A possible label is outside the guide. Move the box over the tube."
+        elif self._pose is None and self._labels.box is not None:
+            box = self._labels.box
+            cue = "Label in view. For a full wrap, show both ends against a plain background."
         return self._progress(cue, box)
 
     def _reject(self) -> Progress:
@@ -409,6 +416,7 @@ class Tracker:
         area = _search_area(image, guide)
         if self._lost:
             return self._reject()
+        self._labels.update(frame, guide)
         h, w = image.shape[:2]
         if guide is None:
             tubes = _tubes(image)
@@ -425,12 +433,14 @@ class Tracker:
                 return self._pause("Fit the guide around one upright tube against a plain background.")
             return self._pause("Center one upright tube against a plain contrasting background.")
         tube = tubes[0]
+        # Padding a source crop for review can legitimately reach the border.
+        # Only the physical sidewall and ends constrain visibility.
+        radius = (tube.diameter + abs(tube.slope) * tube.height) / 2
         if (tube.top <= 0 or tube.bottom >= h or
                 (guide is None and (tube.top < .015*h or tube.bottom > .985*h)) or
-                tube.box[0] <= 0 or tube.box[0] + tube.box[2] >= w):
+                tube.cx - radius <= 0 or tube.cx + radius >= w):
             return self._pause("Move back to show the entire tube, cap to base.", tube.box)
         if guide is not None:
-            radius = (tube.diameter + abs(tube.slope) * tube.height) / 2
             if (tube.top < gy or tube.bottom > gy + gh or
                     tube.cx - radius < gx or tube.cx + radius > gx + gw):
                 return self._pause("Expand or move the guide to include the whole tube.", tube.box)
@@ -503,5 +513,5 @@ class Tracker:
             source = Region(key, (0, 0, w, h), piece.frame, piece.time_ms)
             patches.append(Patch((col*cw, row*ch, cw, ch), source, (piece.x, piece.y, w, h)))
         views = [v for _, v in self._views.values()]
-        return Reconstruction(self._panorama, views, patches, images)
+        return Reconstruction(self._panorama, views, patches, images, self._labels.views(views))
 

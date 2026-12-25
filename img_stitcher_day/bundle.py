@@ -45,7 +45,7 @@ def _write_image(target: Path, image: Image) -> None:
 
 
 def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[str, Image],
-                  mode: str, on_frame: Callable[[int], None] | None) -> CaptureReceipt:
+                  mode: str, on_frame: Callable[[int], None] | None, *, context: dict) -> CaptureReceipt:
     """Publish video and stills together without a scan acceptance or OCR prerequisite."""
     if mode not in {"frames", "evidence"}:
         raise ValueError("Select frames or evidence for saved images.")
@@ -56,6 +56,9 @@ def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[s
         stage = Path(work) / "capture"
         stage.mkdir(mode=0o700)
         _save_video(recording, stage / "capture.mp4")
+        (stage / "capture.json").write_text(
+            json.dumps(context, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
         if mode == "frames":
             frames = stage / "frames"
             frames.mkdir(mode=0o700)

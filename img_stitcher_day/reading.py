@@ -20,11 +20,15 @@ class _Surface:
     frame: int | None = None
     time_ms: int | None = None
     seam: int | None = None
+    tube_view: bool = False
 
-    def regions(self, points) -> list[Region]:
+    def regions(self, points, *, quarter_turn: bool = False) -> list[Region]:
         """Unroll a detector box into one or two half-open source rectangles."""
         height, width = self.image.shape[:2]
         xy = np.asarray(points, dtype=float)
+        if quarter_turn:
+            # Inverse of np.rot90: map detector pixels back before clipping.
+            xy = np.column_stack((width - 1 - xy[:, 1], xy[:, 0]))
         left, top = np.floor(xy.min(axis=0)).astype(int).tolist()
         right, bottom = np.floor(xy.max(axis=0)).astype(int).tolist()
         left, top = max(0, left), max(0, top)
@@ -53,8 +57,8 @@ def _surfaces(
             # Do not join the ends of an incomplete turn.
             shift = result.panorama.shape[1] // 2
             yield _Surface("panorama", np.roll(result.panorama, shift, axis=1), seam=shift)
-    for view in result.views:
-        yield _Surface(view.key, view.image, view.index, view.time_ms)
+    for view in (*result.views, *result.label_views):
+        yield _Surface(view.key, view.image, view.index, view.time_ms, tube_view=True)
     if cap is not None:
         yield _Surface("cap", cap.image, cap.index, cap.time_ms)
 
@@ -62,6 +66,7 @@ def _surfaces(
 def _record(
     groups: dict, name: str, text: str, method: str, regions: list[Region],
     ordinal: int, score: float | None = None, *, symbology: str = "", raw: bytes = b"",
+    rotation_ccw: int | None = None,
 ) -> None:
     """Coalesce exact repeats while retaining line order and each source region."""
     key = (name, text, symbology, raw)
@@ -71,13 +76,17 @@ def _record(
             details.update(format=symbology, bytes_base64=b64encode(raw).decode("ascii"))
         groups[key] = Observation(name, text, "observed", method, confidence=score, details=details)
     item = groups[key]
-    first = len(item.evidence)
-    item.evidence.extend(regions)
+    indices = []
+    for region in regions:
+        if region not in item.evidence:
+            item.evidence.append(region)
+        indices.append(item.evidence.index(region))
     item.details["occurrences"].append({
         "index": ordinal,
-        "regions": list(range(first, first + len(regions))),
+        "regions": indices,
         "confidence": score,
         "across_seam": len(regions) == 2,
+        **({"rotation_ccw": rotation_ccw} if rotation_ccw is not None else {}),
     })
 
 
@@ -149,6 +158,14 @@ class LabelReadError(RuntimeError):
         super().__init__(" ".join(errors.values()))
 
 
+def _ocr_inputs(surfaces: Iterator[_Surface]) -> Iterator[tuple[_Surface, Image, int]]:
+    """Mixed print may run both across and along the tube axis."""
+    for source in surfaces:
+        yield source, source.image, 0
+        if source.tube_view and source.image.shape[0] > source.image.shape[1]:
+            yield source, np.ascontiguousarray(np.rot90(source.image)), 90
+
+
 def _read_lines(
     surfaces: Iterator[_Surface], method: str, groups: dict, unresolved: list[Observation],
 ) -> None:
@@ -158,20 +175,21 @@ def _read_lines(
     # Request all detected spans so unreadable boxes remain available for review.
     # Use the engine's own configured acceptance score, including for seam reads.
     text_score = engine.text_score
-    for source in surfaces:
-        lines, _ = engine(source.image, text_score=0.0)
+    for source, pixels, rotation in _ocr_inputs(surfaces):
+        lines, _ = engine(pixels, text_score=0.0)
         for i, (points, text, score) in enumerate(lines or ()):
-            regions = source.regions(points)
+            regions = source.regions(points, quarter_turn=rotation == 90)
             if not regions:
                 continue
             if not text.strip() or float(score) < text_score:
                 unresolved.append(Observation(
                     "ocr_line", None, "unknown", method, regions, float(score),
                     reason="Unreadable text region.",
-                    details={"candidate": text, "index": i},
+                    details={"candidate": text, "index": i, "rotation_ccw": rotation},
                 ))
                 continue
-            _record(groups, "ocr_line", text, method, regions, i, float(score))
+            _record(groups, "ocr_line", text, method, regions, i, float(score),
+                    rotation_ccw=rotation)
 
 
 def _read_codes(

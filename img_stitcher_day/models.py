@@ -32,6 +32,17 @@ class View:
 
 
 @dataclass(frozen=True)
+class LabelView(View):
+    """One visible cap and printed side. The base and liquid may be hidden."""
+    cap_box: Box
+    color: str
+
+    @property
+    def key(self) -> str:
+        return f"label_{self.index}"
+
+
+@dataclass(frozen=True)
 class Region:
     """Pixel coordinates in a named evidence image, never a path."""
     image: str
@@ -80,4 +91,5 @@ class Reconstruction:
     views: list[View]  # representative side views, separate from patch sources
     patches: list[Patch]
     images: dict[str, Image]  # all patch source crops keyed by Region.image
+    label_views: list[LabelView] = field(default_factory=list)
 

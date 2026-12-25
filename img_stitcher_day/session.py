@@ -13,7 +13,7 @@ import numpy as np
 
 from .bundle import CaptureReceipt, Result, _save_capture, timestamp
 from .estimates import estimate, validate_profile
-from .models import Box, Frame, Image, Progress, Reconstruction
+from .models import Box, Frame, Image, Observation, Progress, Reconstruction, Region
 from .reading import read_label
 from .sources import Recorder
 from .vision import Tracker, photo_view
@@ -44,6 +44,7 @@ class Session:
         self._saved_capture: CaptureReceipt | None = None
         self._guide: Box | None = None
         self._guide_changes: list[dict] = []
+        self._cues: dict[str, int] = {}
         self._state = "new"
         self._reason = ""
         self._progress = Progress(0., "Center one upright tube.", gaps=[(0., 360.)])
@@ -124,6 +125,8 @@ class Session:
         try:
             frame = self._frame(image, time_ms)
             self._progress = self._tracker.update(frame, guide=guide)
+            cue = self._progress.cue
+            self._cues[cue] = self._cues.get(cue, 0) + 1
             if guide != self._guide:
                 self._guide = guide
                 self._guide_changes.append({"frame": frame.index, "time_ms": frame.time_ms, "box": guide})
@@ -202,6 +205,9 @@ class Session:
             raise RuntimeError(f"Capture already saved to {self._saved_capture.video.parent}")
         self._saved_capture = _save_capture(
             directory, self.attempt, self._recording, self._images(self._reconstruct()), images, on_frame,
+            context={"attempt": self.attempt, "frames": self._count, "state": self.state,
+                     "reason": self._reason, "guide_changes": self._guide_changes,
+                     "sidewall_fraction": self._progress.coverage, "frame_cues": self._cues},
         )
         return self._saved_capture
 
@@ -217,7 +223,7 @@ class Session:
         images = dict(reconstruction.images)
         if reconstruction.panorama is not None:
             images["panorama"] = reconstruction.panorama
-        for view in reconstruction.views:
+        for view in (*reconstruction.views, *reconstruction.label_views):
             images[view.key] = view.image
         if self._cap is not None:
             images["cap"] = self._cap.image
@@ -227,12 +233,21 @@ class Session:
         images = self._images(reconstruction)
         errors: dict[str, str] = {}
         observations = []
-        if reconstruction.views or reconstruction.panorama is not None:
-            observations = read_label(reconstruction, self._cap,
-                                      closed=self._progress.seam and self._progress.coverage >= 1.,
-                                      errors=errors)
+        labels = reconstruction.label_views
+        if labels:
+            observations.append(Observation(
+                "cap_color", labels[0].color, "estimated", "cap and printed label geometry",
+                [Region(v.key, v.cap_box, v.index, v.time_ms) for v in labels],
+                reason="Visible cap color only. Review the source image.",
+            ))
+        if labels or reconstruction.views or reconstruction.panorama is not None:
+            observations.extend(read_label(
+                reconstruction, self._cap,
+                closed=self._progress.seam and self._progress.coverage >= 1., errors=errors,
+            ))
         else:
-            errors["label"] = "No usable tube views."
+            errors["label"] = ("No isolated tube or printed label reached OCR. Place one tube "
+                               "inside the guide with clear space above, below and on both sides.")
         try:
             observations.extend(estimate(reconstruction.views, observations, self._profile))
         except Exception as exc:
@@ -248,11 +263,16 @@ class Session:
             },
             "profile": self._profile,
             "guide_changes": self._guide_changes,
+            "frame_cues": self._cues,
             "views": {v.key: {"frame": v.index, "time_ms": v.time_ms, "box": v.source_box}
-                      for v in reconstruction.views},
+                      for v in (*reconstruction.views, *labels)},
+            "label_only_views": [v.key for v in labels],
         }
+        reason = self._reason
+        if labels and not reconstruction.views and self.state == "incomplete":
+            reason = f"Partial label only. No complete tube turn. {reason}"
         self._result = Result(
-            self._attempt, self.state, self._reason, self._source, self._started,
+            self._attempt, self.state, reason, self._source, self._started,
             self.progress, images, observations, errors, reconstruction.patches,
             metadata, self._recording, _include_recording=self._retain,
         )

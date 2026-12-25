@@ -280,6 +280,12 @@ def _family(looks: list[_Look], lines: list[Observation], profile: dict | None,
     ]
     candidates = sorted(matches, key=lambda f: -len(set(matches[f])))
     details = {"appearance": features, "printed_families": candidates, "profile_match": match}
+    product_regions = [region for line in lines
+                       if re.search(r"\b(?:BD[®\s-]*)?Vacutainer\b", line.value, re.IGNORECASE)
+                       for region in line.evidence]
+    if product_regions:
+        details["printed_product"] = "Vacutainer"
+        evidence.extend(product_regions)
     if profile:
         details["profile"] = profile["name"]
     if len(candidates) > 1:
@@ -291,6 +297,10 @@ def _family(looks: list[_Look], lines: list[Observation], profile: dict | None,
     if match:
         return Observation("tube_type", profile["name"], "estimated", _METHOD, evidence,
                            reason="Selected profile matches cap color and crop proportions",
+                           details=details)
+    if product_regions:
+        return Observation("tube_type", "Vacutainer", "estimated", _METHOD, evidence,
+                           reason="Printed product name only. Additive and contents unconfirmed.",
                            details=details)
     return Observation("tube_type", None, "unknown", _METHOD, evidence,
                        reason="No distinctive product text or matched visual profile", details=details)

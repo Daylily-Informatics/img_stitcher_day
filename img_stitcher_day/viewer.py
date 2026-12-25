@@ -514,6 +514,10 @@ class ReviewPane(QWidget):
         controls.addWidget(self.location)
         if not complete:
             controls.addWidget(_label(result.reason or "Required views are missing.", "warning"))
+        if result.metadata.get("label_only_views"):
+            controls.addWidget(_label(
+                "Partial label evidence available. Select a reading to see its source. "
+                "These views cannot establish fill or a complete turn.", "hint"))
         if result.errors:
             controls.addWidget(_label("\n".join(f"{name} — {message}"
                                                 for name, message in result.errors.items()), "warning"))

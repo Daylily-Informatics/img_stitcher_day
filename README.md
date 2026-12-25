@@ -29,6 +29,14 @@ For a headless installation use `python -m pip install -e .`. For both desktop a
 
 **Mirror preview** below the image flips the live view left to right, including the guide and detected outline. Drag the guide normally in either orientation. Select **Unmirror preview** to switch back. Saved frames, video, panorama and OCR keep their original orientation.
 
+### When a label is visible but coverage stays at zero
+
+The viewer tracks two kinds of evidence. Panorama coverage requires a complete silhouette and matching surface features across a turn. A colored cap with a light printed label beneath it can also supply partial views for OCR and barcode reading. These views contribute no angular coverage or fill measurement. The cap color and printed product name are suggestions for review. A printed capacity alone says nothing about the amount in the tube.
+
+If a label is outside the guide, move or resize the guide to include it. Leave room between the tube and all four frame edges, keep fingers off the printed area and rotate one tube per recording. A brief label cue can be a false detection. The viewer keeps sharp crops from one continuous track and keeps unrelated objects separate. Select a reading in review to inspect its original crop. The text reader handles print across and along the tube and maps both orientations back to the original pixels.
+
+Automatic camera saves include `capture.json` with frame counts, guide changes, guidance messages and capture disposition. The optional scan export contains OCR and source regions in `result.json`. The `label_only_views` list identifies partial crops, and `views` gives their source boxes, frame indices and times. These files and the raw images may be sensitive.
+
 For a saved clip, select **Process video file…**. A phone can also act as a system camera. Imported clips and single photos retain their original files and use the full image for detection. Supply a separate photo for a marked cap on an imported video.
 
 The detector needs a nearly vertical silhouette with visible sides. It can miss transparent walls or confuse other objects with a tube. The tracker unwraps the central visible arc of an estimated cylinder, registers signed motion and selects clear patches across a 36 × 12 grid. The modeled sidewall spans approximately 12–97% of the detected height. It requires a match between the ends of the observed arc. Text on shoulders or heels may only be available on source crops. Uniform labels, repetitive marks, fast motion, glare, fingers and an indistinct seam can leave a scan incomplete or produce an incorrect match. Tube identity and geometry estimates remain heuristic.
