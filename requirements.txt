@@ -1,4 +1,1 @@
-opencv-python-headless
-numpy
-ipython
-pytest
+-e .[viewer]

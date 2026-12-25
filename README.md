@@ -1,3 +1,163 @@
+# Tube capture and cylindrical label stitching
+
+This standalone Python package turns overlapping views of a hand-rotated tube into a reviewable panorama. The desktop viewer, CLI and Python API share the same local session. No cloud account or laboratory service is required. The original two-image experiment follows the [operator and API guide](#capture-and-review).
+
+**Development status.** The reconstruction and optical estimates are experimental. No camera, tube profile, OCR accuracy, specimen classification or AWS configuration has been qualified. A complete capture is a coverage decision. An operator still needs to compare the readings with the original. No workflow here verifies a specimen, identifies a person or changes an accession.
+
+## Installation
+
+**Upgrading from 0.0.x to 1.0.0** — Create a fresh environment. The requirements file now installs the package and desktop viewer in editable mode. It replaces headless OpenCV with the desktop build and drops IPython and pytest from the default install. For a command-line or API installation without Qt, install the package without extras. The original two-image scripts remain in the checkout. Start new capture workflows with `tube-scan` or the Python `Session` API.
+
+Use Python 3.11 or 3.12 in an isolated environment. Run these commands from the checkout. Install only the extras you intend to use. The local OCR models ship with the RapidOCR dependency.
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[viewer]'
+tube-scan view
+```
+
+For a headless installation use `python -m pip install -e .`. For both desktop and AWS components choose `python -m pip install -e '.[viewer,aws]'`. The AWS commands import the SDK only when explicitly invoked. The Qt viewer performs local analysis only.
+
+## Capture and review
+
+1. Open **Camera storage…** before the first recording. Select **MP4 and every recorded frame as PNG**, **Choose folder…**, then **Save settings**. Use an existing private folder with space for full-frame images. The viewer remembers this choice. You can change it before another capture.
+2. Choose the camera index, mark **The cap has markings** if needed, and select a calibration profile only if it applies. Choose **Open camera preview**. Grant access to the launching app when prompted. On macOS use System Settings → Privacy & Security → Camera. Preview alone records nothing.
+3. Place one upright tube against a plain contrasting background. Drag inside the guide to move it. Drag any corner or edge to resize it independently in width and height. Leave a little space around the sides, cap and base. Adjust in preview or while recording. Release the pointer to apply the new search area. **Reset guide** restores the centered box. The MP4 and frame images include everything visible in the camera, including the background.
+4. Select **Start recording** and rotate slowly. **REC** shows elapsed time and frame count. **Readable sidewall** can stay at 0% while recording. Amber spans mark missing angles. Follow the seam cue even at 100% coverage. Keep fingers clear of the label. A marked cap requires confirmation of the same tube and a focused top view.
+5. Choose **Stop and save** or let capture finish automatically. The camera closes. Saving runs before final OCR, even on an incomplete scan. Watch the frame counter and choose **Open capture folder** in review to find the MP4, frame images and any available panorama. **Cancel and discard** cancels an active capture without saving it. Closing a recording window requests a stop and review.
+6. Review the readings separately. **Export incomplete scan…** saves a draft. **Accept and export…** records human acceptance of a complete scan. The optional video checkbox adds a copy to that scan export. Saved camera files stay on disk through retakes, discard and normal exit. After an automatic save error keep the window open and choose **Retry saving video and images…** for this attempt. Change the configured folder separately for future captures.
+7. **Inspect a single photo** estimates what is visible on one side. It cannot close a seam. A photo may support a fill estimate even when there is no recording.
+
+**Mirror preview** below the image flips the live view left to right, including the guide and detected outline. Drag the guide normally in either orientation. Select **Unmirror preview** to switch back. Saved frames, video, panorama and OCR keep their original orientation.
+
+### When a label is visible but coverage stays at zero
+
+Stop and save once you have shown the available print. If the camera or an imported video ends without a verified full sidewall, the viewer automatically tries to flatten the visible label. Move slowly enough that successive views share several distinctive printed marks. Reversing direction is fine. Keep the same tube in the guide throughout the recording.
+
+The viewer opens the widest matched section first. Use **Show source stills** to inspect the original crops and **Back to section** to return. Each section uses overlapping, sharp stills from a single track. Dark margins and gaps are missing data. Separate sections have no established relative positions. When too few distinct angles match, the viewer explains why it could not create a section. A partial stitch never increments measured sidewall coverage or authorizes acceptance. Dimensions and alignments are estimates. Check text near a join against its stills.
+
+The app saves sections as `partial_label_1.png`, `partial_label_2.png` and so on, alongside their contributing crops in both camera storage modes and in review exports. The `partial_label` record in `capture.json` and in the `capture` section of `result.json` reports the outcome. Each section lists source image keys, zero-based frame indices, elapsed milliseconds, original crop boxes, the estimated cylinder geometry and the transform from each flattened strip into the section. Column intervals include the left bound and exclude the right. OCR continues to use the original selected views and the tracked panorama. Partial composites remain visual review aids.
+
+The viewer tracks two kinds of evidence. Panorama coverage requires a complete silhouette and matching surface features across a turn. A colored cap with a light printed label beneath it can also supply partial views for OCR and barcode reading. These views contribute no angular coverage or fill measurement. The cap color and printed product name are suggestions for review. A printed capacity alone says nothing about the amount in the tube.
+
+If a label is outside the guide, move or resize the guide to include it. Leave room between the tube and all four frame edges, keep fingers off the printed area and rotate one tube per recording. A brief label cue can be a false detection. The viewer keeps sharp crops from one continuous track and keeps unrelated objects separate. Select a reading in review to inspect its original crop. The text reader handles print across and along the tube and maps both orientations back to the original pixels.
+
+Automatic camera saves include `capture.json` with frame counts, guide changes, guidance messages and capture disposition. The optional scan export contains OCR and source regions in `result.json`. The `label_only_views` list identifies partial crops, and `views` gives their source boxes, frame indices and times. These files and the raw images may be sensitive.
+
+For a saved clip, select **Process video file…**. A phone can also act as a system camera. Imported clips and single photos retain their original files and use the full image for detection. Supply a separate photo for a marked cap on an imported video.
+
+The detector needs a nearly vertical silhouette with visible sides. It can miss transparent walls or confuse other objects with a tube. The tracker unwraps the central visible arc of an estimated cylinder, registers signed motion and selects clear patches across a 36 × 12 grid. The modeled sidewall spans approximately 12–97% of the detected height. It requires a match between the ends of the observed arc. Text on shoulders or heels may only be available on source crops. Uniform labels, repetitive marks, fast motion, glare, fingers and an indistinct seam can leave a scan incomplete or produce an incorrect match. Tube identity and geometry estimates remain heuristic.
+
+### Camera storage
+
+The viewer and configuration command share the private JSON file `$HOME/.config/img_stitcher_day/viewer.json`. Its `output` field holds an absolute folder path or an explicit null for temporary storage. The `images` field selects `frames` or `evidence`. Missing or invalid settings require choosing storage before camera use. In Python, use `img_stitcher_day.settings.save_settings(output, images)` and `load_settings()`. To configure the viewer from a shell, set `PRIVATE_OUTPUT` to your chosen directory and run
+
+```sh
+tube-scan configure --output "$PRIVATE_OUTPUT" --images frames
+```
+
+* **frames** creates a new `tube-<attempt>` directory per recording. It contains `capture.mp4`, one full-frame PNG per decoded MP4 frame in the `frames` directory starting with `frame-0.png`, and `panorama.png` and `cap.png` when available. PNGs preserve the decoded video pixels, including any video compression. The frame index matches the zero-based evidence index. This mode can consume substantial disk space.
+* **evidence** saves the MP4 and only the available panorama, cap, selected tube views and evidence crops. A missing tube can produce a video without images.
+* **Temporary only** or `tube-scan configure --temporary` keeps the clip temporary through review. Choose **Stop and review**, then **Save video…** for an independent MP4. A separate scan export can also include the video. Leaving review removes the temporary clip.
+
+## Local command line
+
+Use an existing private output directory. The variables below stand for explicit absolute paths supplied by the operator. Scanning a camera starts recording immediately. Use the viewer for a preview or a live cap close-up.
+
+```sh
+tube-scan scan --video "$CLIP" --output "$PRIVATE_OUTPUT"
+tube-scan scan --camera 0 --output "$PRIVATE_OUTPUT"
+tube-scan scan --video "$CLIP" --marked-cap --cap-image "$TOP" --output "$PRIVATE_OUTPUT"
+tube-scan photo --image "$PHOTO" --output "$PRIVATE_OUTPUT"
+```
+
+Add `--profile-json` with a local profile path where appropriate. Add `--retain-video` to a scan only when recording retention is permitted. Each capture has a new UUID. The CLI prints a summary with the manifest location and no decoded label values. A CLI export is a draft. An incomplete camera turn or file ends with exit code 4. A single-photo request returns 0 after processing and retains the incomplete state in its manifest. Code 5 means a completed analysis request had channel errors. Code 1 represents an operation failure, 2 invalid arguments and 130 cancellation. Unknown measurements alone are valid outcomes.
+
+## Python interface
+
+```python
+from img_stitcher_day import Session, Source
+
+
+def review_clip(clip, output, review):
+    with Session() as capture:
+        with Source(video=clip) as source:
+            capture.start(source="file", fps=source.fps)
+            while capture.state == "recording":
+                pair = source.read()
+                if pair is None:
+                    capture.stop("End of recording")
+                    break
+                capture.submit(*pair)
+
+        # The caller closes the input before analysis.
+        result = capture.result()
+        if result.state == "complete" and review(result):
+            return result.accept(output)
+        return result.export(output)
+```
+
+`Session.start(source="frames")` accepts caller-supplied images. Call `submit(image, time_ms)` with upright BGR uint8 frames of the same shape in strictly increasing integer milliseconds. Read `progress.coverage`, `gaps`, `preview`, `box`, `cue` and `seam`. Follow `session.state` for transitions. Use `Session(marked_cap=True)` for a marked cap. In `awaiting_cap`, call `capture_cap(image, time_ms)` for a confirmed camera view or `capture_cap(image, None)` for a separate still. Stop on complete or incomplete. `stop(reason)` ends an unfinished capture. `cancel()` discards the attempt and releases temporary resources. A caller that supplies its own frames owns the camera.
+
+Call `result()` once the source is closed. The same result remains available during the session. Use `result.correct(index, text)` before review is finalized. `accept(directory)` is a human decision. `export(directory)` never claims acceptance. Save needed output before leaving the session context. To read just one image, call `img_stitcher_day.inspect_photo(image, profile=profile)` with a BGR image and a profile dictionary or None.
+
+For live feedback, read `session.frame_count` and `session.elapsed_ms` after each submission. Pass `submit(image, time_ms, guide=(x, y, width, height))` to constrain the search in full-frame pixels. Supply the current box for each side view. Guide changes are recorded by frame and time in the exported capture metadata. Omit the guide for an unguided scan.
+
+Calling `session.save_capture(...)` or `session.result()` computes any partial stitch once after capture stops. For an incomplete turn, inspect `result.metadata["partial_label"]`. Its status is `stitched`, `insufficient_views`, `insufficient_overlap` or `unavailable`. For each item in `sections`, retrieve the BGR image with `result.images[item["image"]]`. The partial label record is null for a full sidewall, a separate top-view requirement with a complete sidewall or a single photo.
+
+Use `Session(review_recording=True)` and `start(source="camera")` to hold the temporary video through review. Once the camera closes, call `session.save_capture(output, images="frames")` before `result()` for automatic storage independent of OCR. The receipt provides `video` and `image_count`. Supply `on_frame` for extraction progress. When `result.has_recording` is true, `result.save_video(directory)` saves the recording independently, including after a scan-only export. `result.set_include_recording(True)` and `result.set_include_recording(False)` control the copy inside a scan export. The initial choice comes from `retain_video`. The session owns temporary media until cancellation or context exit.
+
+### Evidence and retention
+
+The bundle contains `result.json` (schema `img_stitcher_day.capture/1`), available PNG images and optional silent `capture.mp4`. Keep the whole bundle together. The attempt ID is a local identifier. No guessing of external service identifiers or access rights is involved.
+
+* Capture state, cue, missing angle spans in degrees, sidewall fraction, seam, cap evidence and the selected profile describe what was actually available.
+* Image rectangles use top-left x, y, width and height in pixels. A panorama patch maps to its unresampled crop, original frame box and frame/time. Stream indices start at zero. Times are milliseconds since the first submitted frame. A separate still has no stream timestamp.
+* OCR lines and barcode payloads are independent. Repeated lines retain source order and regions. Conflicting readings remain visible. Each observation has a method, status and evidence, plus confidence, uncertainty, unit or reference where available. The correction history records the original observation index and review time.
+* Accepted and draft bundles are separate. They can contain identifying text, background material and tube images. Export only to a private location outside the checkout. The viewer holds camera video in a private temporary directory through review. Discard, retake and normal exit clear the temporary file. The CLI and Python API clear it at stop unless retention or review was selected. An abrupt process kill can leave temporary files. Source clips and saved exports remain untouched.
+* Retained recordings are silent encodings of submitted frames, not exact copies of the source video. The user retains responsibility for the original file. No raw cloud upload is automatic.
+
+### Tube and fill profiles
+
+The optical rules look for printed product names and cap, body, shape and color cues. They can suggest supported families including EDTA, citrate, heparin, serum separator, saliva and buccal collection tubes. A cap color alone cannot establish contents. The specimen suggestion requires compatible visible evidence and explicit specimen wording. Ambiguity is reported as unknown. Full details are in the observation record.
+
+For a calibrated tube, pass a JSON object with measured values for the exact tube and setup. There is no bundled manufacturer calibration. The accepted keys are:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required, nonempty profile identifier. Include the calibration revision. |
+| `inner_top_fraction`, `inner_bottom_fraction` | Required, inner boundaries within the full cap-to-base crop. The top is 0 and the bottom is 1. |
+| `cap_color`, `aspect_range` | Optional pair. One of red, orange, yellow, green, blue, purple or pink plus a minimum and maximum crop height-to-width ratio. |
+| `calibration` | Increasing pairs of height fraction and measured mL for interpolation within the supported range. |
+| `reference_ml`, `reference_name` | Optional pair with a calibration. Declare the actual reference volume and its meaning to compute percent. |
+| `empty_reference_bgr` | Three measured BGR medians (0–255) from upper, middle and lower thirds of a controlled empty reference with contrasting background. Sample the central 60% of the width and exclude 6% at each end of the inner column. |
+
+Visible height fraction, calibrated mL and percent of a named volume are separate fields. A visible heel can support presence even with a hidden surface. Unknown never means zero. Clear liquids, gel, tinted walls, labels and a curved base can confuse estimates. A reference match suggests an empty tube but cannot rule out transparent liquid.
+
+## Optional AWS analysis
+
+Only use authorized inputs and approved account, Region, service terms, storage and retention. Supply the direct named SSO or shared credentials profile and Region explicitly. The SDK obtains credentials locally. These commands do not provision infrastructure, change access policies or start background polling.
+
+* [Textract](https://docs.aws.amazon.com/textract/latest/APIReference/API_DetectDocumentText.html) reads one selected PNG or JPEG source image. Supply the exact evidence key listed in the local manifest. Use the crop if a full view is unnecessary.
+* [Rekognition Video](https://docs.aws.amazon.com/rekognition/latest/APIReference/API_StartTextDetection.html) reads an existing versioned S3 object. Use the exact bucket, key and version approved for this attempt. No local clip is uploaded. A token links a repeated start for the same request with the provider’s job. Keep the job receipt for retrieval.
+* Run `aws-video-get` with that receipt. Exit 3 means pending. Reuse the same receipt later. On success the command consumes the result pages. Video timestamps are approximate. Never use them to establish exact frame correspondence or automatic stopping.
+
+```sh
+tube-scan aws-image --profile "$PROFILE" --region "$REGION" --attempt "$ATTEMPT" \
+  --image "$PANORAMA" --evidence-key panorama --allow-image --output "$IMAGE_RESULT"
+tube-scan aws-video-start --profile "$PROFILE" --region "$REGION" --attempt "$ATTEMPT" \
+  --bucket "$BUCKET" --key "$KEY" --version "$VERSION" --allow-video --output "$JOB"
+tube-scan aws-video-get --profile "$PROFILE" --region "$REGION" \
+  --job-file "$JOB" --allow-video --output "$VIDEO_RESULT"
+```
+
+The standalone API exposes `img_stitcher_day.aws.AwsAnalysis` with `read_image`, `start_video` and `get_video`. Cloud results are separate JSON evidence records (`img_stitcher_day.aws/1`) with provider request IDs and regions. Review them alongside local readings. A failed request does not trigger another provider or change the original capture.
+
+---
+
+## Original two-image experiment
+
 # Stitching Together Overlapping Images Of The Outside of A Cylinder Into A Single Flattened Image 
 
 ## or, 'How I Have Been Collaborating w/chatGPT4'
@@ -668,7 +828,3 @@ cv2.imwrite('unwrapped_cylinder_corrected.png', unwrapped_image)
 [Insert Styled Dynamic Text Into Markup!](https://github.com/Daylily-Informatics/github_markdown_text_colorizer/tree/main)_
 
 <img src="http://flux.glass/format_gh_text?txt=...+like+so&bg_color=%23454149&txt_color=%2361edff&font=Monoid-Regular-HalfTight-Dollar-0-1-l&font_size=16&width=249&ret_type=img" />
-
-
-
-
