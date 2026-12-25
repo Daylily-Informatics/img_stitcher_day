@@ -6,6 +6,8 @@ This standalone Python package turns overlapping views of a hand-rotated tube in
 
 ## Installation
 
+**Upgrading from 0.0.x to 1.0.0** — Create a fresh environment. The requirements file now installs the package and desktop viewer in editable mode. It replaces headless OpenCV with the desktop build and drops IPython and pytest from the default install. For a command-line or API installation without Qt, install the package without extras. The original two-image scripts remain in the checkout. Start new capture workflows with `tube-scan` or the Python `Session` API.
+
 Use Python 3.11 or 3.12 in an isolated environment. Run these commands from the checkout. Install only the extras you intend to use. The local OCR models ship with the RapidOCR dependency.
 
 ```sh
