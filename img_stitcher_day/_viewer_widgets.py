@@ -41,6 +41,7 @@ class Preview(QWidget):
         self.setMouseTracking(True)
         self._editable = False
         self._guide_visible = True
+        self._mirrored = False
         # Coordinates are fractions of the source, never the surrounding widget.
         self._selection: QRectF | None = None
         self._drag: tuple[str, QPointF, QRectF] | None = None
@@ -64,6 +65,22 @@ class Preview(QWidget):
         if not editable:
             self._end_drag()
         self.update()
+
+    def set_mirrored(self, enabled: bool):
+        """Reflect the display and pointer together, keeping source pixels untouched."""
+        self._end_drag()
+        self._mirrored = enabled
+        self.update()
+
+    def _pointer(self, event) -> QPointF:
+        pos = event.position()
+        # The fitted image is centered in the widget, including any letterboxing.
+        return QPointF(self.width() - pos.x(), pos.y()) if self._mirrored else pos
+
+    def _cursor(self, handle: str | None):
+        if self._mirrored and handle in {"nw", "ne", "sw", "se"}:
+            handle = handle[0] + ("e" if handle[1] == "w" else "w")
+        return self._cursors.get(handle, Qt.CursorShape.ArrowCursor)
 
     def set_guide_visible(self, visible: bool):
         self._guide_visible = visible
@@ -140,13 +157,14 @@ class Preview(QWidget):
         return "move" if guide.contains(pos) else None
 
     def mousePressEvent(self, event):
-        handle = self._hit(event.position())
+        pos = self._pointer(event)
+        handle = self._hit(pos)
         if handle is None or event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
         rect = _fitted(self.image, QRectF(self.rect()))
-        self._drag = handle, self._relative(event.position(), rect), self._region()
-        self.setCursor(Qt.CursorShape.ClosedHandCursor if handle == "move" else self._cursors[handle])
+        self._drag = handle, self._relative(pos, rect), self._region()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor if handle == "move" else self._cursor(handle))
         event.accept()
 
     def _drag_to(self, pos: QPointF):
@@ -173,21 +191,23 @@ class Preview(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event):
+        pos = self._pointer(event)
         if self._drag is not None:
-            self._drag_to(event.position())
+            self._drag_to(pos)
         else:
-            self.setCursor(self._cursors.get(self._hit(event.position()), Qt.CursorShape.ArrowCursor))
+            self.setCursor(self._cursor(self._hit(pos)))
 
     def mouseReleaseEvent(self, event):
         if self._drag is None or event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
             return
-        self._drag_to(event.position())
+        pos = self._pointer(event)
+        self._drag_to(pos)
         changed = self._draft != self._region()
         if changed:
             self._selection = self._draft
         self._end_drag()
-        self.setCursor(self._cursors.get(self._hit(event.position()), Qt.CursorShape.ArrowCursor))
+        self.setCursor(self._cursor(self._hit(pos)))
         if changed:
             self.guide_changed.emit(self.guide_box())
         event.accept()
@@ -210,6 +230,9 @@ class Preview(QWidget):
                 p.drawText(area, Qt.AlignmentFlag.AlignCenter, "Open a camera or select a video")
                 return
             rect = _fitted(self.image, area)
+            if self._mirrored:
+                p.translate(area.width(), 0.0)
+                p.scale(-1.0, 1.0)
             p.drawImage(rect, self.image)
             if self.top:
                 radius = min(rect.width(), rect.height()) * 0.23

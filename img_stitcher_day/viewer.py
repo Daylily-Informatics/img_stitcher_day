@@ -34,6 +34,7 @@ QPushButton, QComboBox, QSpinBox { background: white; border: 1px solid #afc0cb;
  border-radius: 6px; padding: 8px; min-height: 18px; }
 QComboBox { padding-right: 20px; }
 QPushButton:hover { background: #e6f2f7; }
+QPushButton:checked { background: #d5f3e9; border-color: #096b60; color: #075c51; font-weight: 600; }
 QPushButton#go { color: white; background: #096b60; border-color: #096b60; font-weight: 600; }
 QPushButton#go:hover { background: #004d48; }
 QPushButton#stop { color: #9e321c; border-color: #c56755; }
@@ -182,6 +183,13 @@ class CapturePane(QWidget):
         self.preview.guide_changed.connect(self._guide_changed)
         self.reset_guide = _button("Reset guide", self.preview.reset_guide)
         self.reset_guide.setMaximumWidth(130)
+        self.mirror = QPushButton("Mirror preview")
+        self.mirror.setCheckable(True)
+        self.mirror.setToolTip("Flip the preview left to right. Saved images, video and OCR stay unchanged.")
+        self.mirror.toggled.connect(self.preview.set_mirrored)
+        self.mirror.toggled.connect(
+            lambda checked: self.mirror.setText("Unmirror preview" if checked else "Mirror preview"))
+        self.mirror.setMaximumWidth(165)
         self.guide_hint = _label("Drag inside the box to move it. Drag an edge or corner to resize.", "hint")
         self.strip = WrapPreview()
         self.recording = _label("", "lead", False)
@@ -192,7 +200,7 @@ class CapturePane(QWidget):
         self.gaps = _label("", "hint")
         left.addWidget(self.recording)
         left.addWidget(self.preview, 1)
-        left.addLayout(_row(self.guide_hint, self.reset_guide))
+        left.addLayout(_row(self.guide_hint, self.reset_guide, self.mirror))
         left.addWidget(self.progress)
         left.addWidget(self.strip)
         left.addWidget(self.gaps)
@@ -352,6 +360,7 @@ class CapturePane(QWidget):
         self.preview.set_editable(editing)
         self.guide_hint.setVisible(editing)
         self.reset_guide.setVisible(editing)
+        self.mirror.setVisible(stage in {"preview", "recording", "top"})
         self.owner.state.setText({
             "idle": "Ready", "opening": "Opening source", "preview": "Preview only",
             "recording": "Starting recording" if camera else "Reading video",
