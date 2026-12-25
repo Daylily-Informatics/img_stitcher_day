@@ -1,0 +1,573 @@
+"""Offline Qt viewer for camera capture, recorded clips and local evidence review."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+from ._viewer_jobs import CaptureJob, ExportJob
+from ._viewer_widgets import Evidence, Preview, WrapPreview
+from .session import Result
+
+_STYLE = """
+QWidget { font-size: 14px; color: #1e364b; }
+QMainWindow, QWidget#shell { background: #f3f6f8; }
+QFrame#card { background: white; border: 1px solid #d8e2e9; border-radius: 10px; }
+QLabel { background: transparent; }
+QLabel#title { font-size: 23px; font-weight: 650; }
+QLabel#lead { font-size: 16px; font-weight: 600; }
+QLabel#hint { color: #50677a; font-size: 13px; }
+QLabel#state { color: #075c51; background: #d5f3e9; padding: 7px 12px; border-radius: 6px; font-weight: 600; }
+QLabel#warning { color: #8a3909; background: #fff0df; padding: 8px; border-radius: 4px; }
+QPushButton, QComboBox, QSpinBox { background: white; border: 1px solid #afc0cb;
+ border-radius: 6px; padding: 8px; min-height: 18px; }
+QComboBox { padding-right: 20px; }
+QPushButton:hover { background: #e6f2f7; }
+QPushButton#go { color: white; background: #096b60; border-color: #096b60; font-weight: 600; }
+QPushButton#go:hover { background: #004d48; }
+QPushButton#stop { color: #9e321c; border-color: #c56755; }
+QPushButton:disabled, QPushButton#go:disabled, QPushButton#stop:disabled,
+QComboBox:disabled, QSpinBox:disabled { color: #728596; background: #edf1f4; border-color: #dae3e9; }
+QPushButton:focus, QComboBox:focus, QSpinBox:focus { border-color: #017cad; }
+QTableWidget { background: white; color: #1e364b; border: 1px solid #d8e2e9;
+ selection-background-color: #ceeae9; selection-color: #004d48; }
+QPlainTextEdit, QComboBox QAbstractItemView, QInputDialog, QMessageBox { background: white; }
+QHeaderView::section { background: #eaf0f4; color: #405669; padding: 6px; border: 0; }
+QScrollArea { background: transparent; border: 0; }
+QSplitter::handle { background: transparent; }
+"""
+
+
+def _label(text: str = "", kind: str = "", wrap: bool = True) -> QLabel:
+    label = QLabel()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(wrap)
+    label.setObjectName(kind)
+    label.setText(text)
+    return label
+
+
+def _button(text, action, kind=""):
+    button = QPushButton(text)
+    button.setObjectName(kind)
+    button.clicked.connect(action)
+    return button
+
+
+def _row(*widgets):
+    row = QHBoxLayout()
+    for widget in widgets:
+        row.addWidget(widget)
+    return row
+
+
+def _card():
+    card = QFrame()
+    card.setObjectName("card")
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(16, 16, 16, 16)
+    layout.setSpacing(10)
+    return card, layout
+
+
+def _split(parent, main, controls, widths):
+    splitter = QSplitter()
+    splitter.setHandleWidth(12)
+    splitter.setChildrenCollapsible(False)
+    splitter.addWidget(main)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setMinimumWidth(315)
+    scroll.setWidget(controls)
+    splitter.addWidget(scroll)
+    splitter.setSizes(widths)
+    layout = QVBoxLayout(parent)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(splitter)
+
+
+def _message(parent, title, detail):
+    dialog = QMessageBox(parent)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setWindowTitle(title)
+    dialog.setText(title)
+    dialog.setInformativeText(detail)
+    dialog.exec()
+
+
+_VIDEO = "Video (*.mp4 *.mov *.avi *.mkv *.m4v *.webm);;All files (*)"
+_PHOTO = "Cap photograph (*.png *.jpg *.jpeg *.bmp *.tiff);;All files (*)"
+
+
+class CapturePane(QWidget):
+    def __init__(self, owner: Window):
+        super().__init__()
+        self.owner = owner
+        self.profile: Path | None = None
+        image, left = _card()
+        self.preview = Preview()
+        self.strip = WrapPreview()
+        self.progress = _label("Readable sidewall", "lead")
+        self.gaps = _label("", "hint")
+        left.addWidget(self.preview, 1)
+        left.addWidget(self.progress)
+        left.addWidget(self.strip)
+        left.addWidget(self.gaps)
+
+        panel, right = _card()
+        self.settings = QWidget()
+        config = QVBoxLayout(self.settings)
+        config.setContentsMargins(0, 0, 0, 0)
+        config.addWidget(_label("Capture source", "lead"))
+        self.camera = QSpinBox()
+        self.camera.setRange(0, 2147483647)
+        self.camera.setValue(0)
+        form = QFormLayout()
+        form.addRow("Camera index", self.camera)
+        config.addLayout(form)
+        config.addWidget(_label(
+            "Use a webcam, USB camera or phone available to the system as a camera. "
+            "For a recorded mobile video, select the file instead.", "hint"))
+        self.marked = QCheckBox("The cap has markings")
+        self.marked.setToolTip("Require a separate, readable top view of this same tube.")
+        self.retain = QCheckBox("Keep recording with export")
+        config.addWidget(self.marked)
+        config.addWidget(self.retain)
+        config.addWidget(_label(
+            "Video stays temporary by default. Original files on disk are unchanged.", "hint"))
+        self.profile_name = _label("No calibration profile selected", "hint")
+        self.clear_profile = _button("Clear", self._clear_profile)
+        self.clear_profile.setEnabled(False)
+        config.addLayout(_row(_button("Choose profile…", self._profile), self.clear_profile))
+        config.addWidget(self.profile_name)
+        right.addWidget(self.settings)
+        self.cue = _label("", "lead")
+        right.addWidget(self.cue)
+        self.confirm = QCheckBox("Same tube, top markings in focus")
+        right.addWidget(self.confirm)
+        self.open = _button("Open camera preview", self._open, "go")
+        self.file = _button("Process video file…", self._file)
+        self.photo = _button("Inspect a single photo…", self._photo)
+        self.photo.setToolTip("Read the visible side and estimate fill. A photo is always a partial view.")
+        self.record = _button("Start recording", self._record, "go")
+        self.top = _button("Capture top", self._top, "go")
+        self.confirm.toggled.connect(self.top.setEnabled)
+        self.stop = _button("Stop early", self._stop, "stop")
+        self.cancel = _button("Cancel and discard", self._cancel)
+        right.addStretch(1)
+        for widget in (self.open, self.file, self.photo, self.record, self.top, self.stop, self.cancel):
+            right.addWidget(widget)
+        _split(self, image, panel, [735, 350])
+        self.reset()
+
+    def reset(self):
+        self.preview.reset()
+        self.strip.clear()
+        self.progress.setText("Readable sidewall  0%")
+        self.gaps.setText("Amber marks missing areas. Keep rotating until every gap closes.")
+        self.set_stage("idle", "Use a plain, contrasting background. Fill about 55–90% of the "
+                               "frame height with one upright tube.")
+
+    def _profile(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select tube profile", "", "JSON (*.json)")
+        if path:
+            self.profile = Path(path)
+            self.profile_name.setText(self.profile.name)
+            self.clear_profile.setEnabled(True)
+
+    def _clear_profile(self):
+        self.profile = None
+        self.profile_name.setText("No calibration profile selected")
+        self.clear_profile.setEnabled(False)
+
+    def _open(self):
+        self.owner.start(self.camera.value(), None)
+
+    def _file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select tube video", "", _VIDEO)
+        if path:
+            self.owner.start(None, Path(path))
+
+    def _record(self):
+        self.record.setEnabled(False)
+        self.owner.job.record_requested.set()
+
+    def _photo(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Inspect one tube photo", "",
+                                              "Image (*.png *.jpg *.jpeg *.bmp *.tiff)")
+        if path:
+            self.owner.start(None, None, photo=Path(path))
+
+    def _top(self):
+        if self.stage == "still":
+            path, _ = QFileDialog.getOpenFileName(self, "Select the same tube’s cap", "", _PHOTO)
+            if not path:
+                return
+            still = Path(path)
+        else:
+            still = None
+        self.confirm.setChecked(False)
+        self.owner.job.capture_top(still)
+
+    def _stop(self):
+        self.owner.job.stop_capture(False)
+        self.set_stage("stopping", "Closing source and preparing the incomplete result.")
+
+    def _cancel(self):
+        self.owner.job.stop_capture(True)
+        self.set_stage("closing", "Discarding the attempt and closing the source.")
+
+    def set_stage(self, stage, cue):
+        self.stage = stage
+        self.owner.state.setText({
+            "idle": "Ready", "opening": "Opening source", "preview": "Preview only",
+            "recording": "Reading video" if self.owner.job and self.owner.job.video else "Recording",
+            "top": "Cap view", "still": "Cap photo", "analysis": "Analyzing",
+            "closing": "Discarding", "stopping": "Stopping",
+        }[stage])
+        self.settings.setEnabled(stage == "idle")
+        self.open.setVisible(stage == "idle")
+        self.file.setVisible(stage == "idle")
+        self.photo.setVisible(stage == "idle")
+        self.record.setVisible(stage == "preview")
+        self.record.setEnabled(stage == "preview")
+        self.top.setVisible(stage in {"top", "still"})
+        self.confirm.setVisible(stage in {"top", "still"})
+        self.confirm.setChecked(False)
+        self.top.setEnabled(False)
+        self.top.setText("Choose cap photo…" if stage == "still" else "Capture top")
+        self.stop.setVisible(stage in {"recording", "top", "still"})
+        self.cancel.setVisible(stage not in {"idle", "closing"})
+        if stage == "top":
+            cue += " Keep the same tube in frame during the turn."
+        self.cue.setText(cue)
+
+    def refresh(self):
+        latest = self.owner.job.take_preview()
+        if latest is None:
+            return
+        image, status, top = latest
+        self.preview.show_frame(image, status.box if status else None, top)
+        if status is None or top:
+            return
+        if self.stage == "recording":
+            self.cue.setText(status.cue)
+        self.strip.set_progress(status)
+        self.progress.setText(f"Readable sidewall  {status.coverage:.1%}")
+        if status.gaps:
+            gaps = ", ".join(f"{a:.0f}°–{b:.0f}°" for a, b in status.gaps[:4])
+            more = f" and {len(status.gaps) - 4} more" if len(status.gaps) > 4 else ""
+            self.gaps.setText(f"Missing angles in amber   {gaps}{more}")
+        elif not status.seam:
+            self.gaps.setText("Waiting for a match to the start of the turn.")
+        else:
+            self.gaps.setText("The starting view matches the final strip.")
+
+def _display(value) -> str:
+    if value is None:
+        return "—"
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+class ReviewPane(QWidget):
+    def __init__(self, owner: Window, result: Result):
+        super().__init__()
+        self.owner = owner
+        self.result = result
+        complete = result.state == "complete"
+        self.choice = QComboBox()
+        self.choice.setMinimumContentsLength(10)
+        self.choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.canvas = Evidence()
+        self.focus = _button("Show region", self.canvas.focus_region)
+        self.focus.setEnabled(False)
+        self.save = _button("Accept and export…" if complete else "Export incomplete…",
+                            owner.export, "go")
+        self.edit = _button("Record correction…", self._correct)
+        self.edit.setEnabled(False)
+        left, body = _card()
+        body.addWidget(_label("Source evidence", "lead"))
+        body.addWidget(self.choice)
+        body.addWidget(self.canvas, 1)
+        body.addLayout(_row(_button("Fit", self.canvas.fit), self.focus,
+                            _button("−", lambda: self.canvas.zoom(0.8)),
+                            _button("+", lambda: self.canvas.zoom(1.25))))
+        body.addWidget(_label("Drag to pan. Scroll to zoom. Highlighted boxes mark source pixels.", "hint"))
+
+        right, controls = _card()
+        controls.addWidget(_label("Review readings" if complete else "Incomplete capture", "lead"))
+        if not complete:
+            controls.addWidget(_label(result.reason or "Required views are missing.", "warning"))
+        if result.errors:
+            controls.addWidget(_label("\n".join(f"{name} — {message}"
+                                                for name, message in result.errors.items()), "warning"))
+        controls.addWidget(_label(
+            "Compare each reading to the original. Tube and specimen suggestions require human review.", "hint"))
+        readings = result.observations
+        self.table = QTableWidget(len(readings), 3)
+        self.table.setHorizontalHeaderLabels(["Field", "Reading", "Status"])
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setMinimumSectionSize(64)
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
+        self.table.setMinimumHeight(170)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for i, item in enumerate(readings):
+            for j, value in enumerate((item.name, _display(item.value), item.status)):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                self.table.setItem(i, j, cell)
+        controls.addWidget(self.table, 1)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setMinimumHeight(110)
+        self.details.setPlainText("Select a field to inspect its source." if readings else "No readings returned.")
+        controls.addWidget(self.details)
+        controls.addWidget(self.edit)
+        controls.addWidget(self.save)
+        controls.addLayout(_row(_button("Retake", owner.retake),
+                                _button("Discard", owner.discard)))
+        self.location = _label("", "hint")
+        self.location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        controls.addWidget(self.location)
+        _split(self, left, right, [650, 435])
+        self.choice.currentIndexChanged.connect(self._show_source)
+        self.table.currentCellChanged.connect(self._select)
+        self._list_images([])
+
+    def _list_images(self, regions):
+        self.choice.blockSignals(True)
+        self.choice.clear()
+        # Panorama coordinates and source-frame coordinates are separate spaces.
+        # Show the contributing source strips as well as the stitched region.
+        sources = list(regions)
+        for region in regions:
+            if region.image == "panorama":
+                x, y, w, h = region.box
+                for patch in self.result.patches:
+                    left, top, width, height = patch.box
+                    if (left < x + w and left + width > x and top < y + h and top + height > y
+                            and patch.source not in sources):
+                        sources.append(patch.source)
+        for region in sources:
+            if region.image not in self.result.images:
+                continue
+            name = region.image
+            if region.frame is not None:
+                name += f" • frame {region.frame}"
+            if region.time_ms is not None:
+                name += f" • {region.time_ms / 1000:.3f} s"
+            self.choice.addItem(name, (region.image, region.box))
+        for name in sorted(self.result.images, key=lambda key: (key != "panorama", key)):
+            self.choice.addItem(name, (name, None))
+        self.choice.blockSignals(False)
+        if self.choice.count():
+            self._show_source(0)
+        else:
+            self.choice.setPlaceholderText("No view available")
+
+    def _show_source(self, index):
+        if index < 0:
+            return
+        key, box = self.choice.itemData(index)
+        self.canvas.show_image(self.result.images[key], box)
+        self.focus.setEnabled(box is not None)
+
+    def _select(self, index, *args):
+        if index < 0:
+            return
+        item = self.result.observations[index]
+        lines = [item.name, f"Original   {_display(item.value)} {item.unit or ''}".rstrip(),
+                 f"Method   {item.method}"]
+        if item.reference:
+            lines.append(f"Reference   {item.reference}")
+        if item.confidence is not None:
+            lines.append(f"Confidence   {item.confidence:.1%}")
+        if item.reason:
+            lines.append(item.reason)
+        if item.details:
+            lines.append(json.dumps(item.details, indent=2, ensure_ascii=False))
+        if index in self.result.corrections:
+            lines.append(f"Correction   {self.result.corrections[index]}")
+        if not item.evidence:
+            lines.append("No linked region. Available views are shown for context.")
+        self.details.setPlainText("\n".join(lines))
+        self.edit.setEnabled(self.save.isEnabled())
+        self._list_images(item.evidence)
+
+    def _correct(self):
+        index = self.table.currentRow()
+        if index < 0:
+            return
+        item = self.result.observations[index]
+        value, ok = QInputDialog.getMultiLineText(
+            self, "Record correction", f"Operator value for {item.name}. The original is preserved.",
+            self.result.corrections.get(index, _display(item.value) if item.value is not None else ""))
+        if ok:
+            try:
+                self.result.correct(index, value)
+            except (ValueError, RuntimeError) as exc:
+                _message(self, "Correction unavailable", str(exc))
+                return
+            self.table.item(index, 2).setText("Corrected")
+            self._select(index)
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Tube capture")
+        self.resize(1160, 770)
+        self.setStyleSheet(_STYLE)
+        self.job: CaptureJob | None = None
+        self.writer: ExportJob | None = None
+        self.review: ReviewPane | None = None
+        self.closing = False
+        self.saved = False
+        main = QWidget()
+        main.setObjectName("shell")
+        self.setCentralWidget(main)
+        layout = QVBoxLayout(main)
+        layout.setContentsMargins(22, 18, 22, 22)
+        layout.setSpacing(14)
+        header = QHBoxLayout()
+        header.addWidget(_label("Tube capture", "title", False))
+        header.addStretch(1)
+        header.addWidget(_label("Local processing", "hint", False))
+        self.state = _label("", "state", False)
+        header.addWidget(self.state)
+        layout.addLayout(header)
+        self.pages = QStackedWidget()
+        self.capture = CapturePane(self)
+        self.pages.addWidget(self.capture)
+        layout.addWidget(self.pages, 1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.capture.refresh)
+
+    def start(self, camera: int | None, video: Path | None, photo: Path | None = None):
+        if self.job is not None:
+            return
+        self.saved = False
+        self.job = CaptureJob(camera, video, self.capture.marked.isChecked(),
+                              self.capture.retain.isChecked(), self.capture.profile, photo)
+        self.capture.set_stage("opening", "Opening your selected source…")
+        self.job.stage_changed.connect(self._stage_changed)
+        self.job.finished.connect(self._finished)
+        self.timer.start(33)
+        self.job.start()
+
+    def _stage_changed(self, stage, cue):
+        if self.job is not None and not self.job.discard_requested.is_set():
+            self.capture.set_stage(stage, cue)
+
+    def _finished(self):
+        self.timer.stop()
+        self.capture.refresh()
+        job = self.job
+        if job.error:
+            _message(self, "Capture ended", job.error)
+        if job.result is None or job.discard_requested.is_set():
+            if job.result is not None and job.session is not None and job.session.state != "cancelled":
+                try:
+                    job.session.cancel()
+                except Exception as exc:
+                    _message(self, "Could not clear the attempt", str(exc))
+            job.deleteLater()
+            self.job = None
+            self.capture.reset()
+            if self.closing:
+                self.close()
+            return
+        self.review = ReviewPane(self, job.result)
+        self.pages.addWidget(self.review)
+        self.pages.setCurrentWidget(self.review)
+        self.state.setText("Complete • review" if job.result.state == "complete" else "Incomplete")
+
+    def export(self):
+        directory = QFileDialog.getExistingDirectory(self, "Choose the parent folder for a new export")
+        if not directory:
+            return
+        self.review.setEnabled(False)
+        self.writer = ExportJob(self.job.result, Path(directory))
+        self.state.setText("Saving locally")
+        self.writer.finished.connect(self._exported)
+        self.writer.start()
+
+    def _exported(self):
+        self.review.setEnabled(True)
+        if self.writer.error:
+            self.state.setText("Export failed")
+            _message(self, "Could not export", self.writer.error)
+        else:
+            self.saved = True
+            self.state.setText("Accepted" if self.job.result.state == "complete" else "Saved incomplete")
+            self.review.save.setEnabled(False)
+            self.review.edit.setEnabled(False)
+            self.review.location.setText(f"Saved to {self.writer.path}")
+        self.writer.deleteLater()
+        self.writer = None
+        if self.closing:
+            self.close()
+
+    def _clear_attempt(self) -> bool:
+        if self.review and not self.saved:
+            choice = QMessageBox.question(
+                self, "Discard this attempt?", "The unsaved readings and temporary recording will be lost.",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+            if choice != QMessageBox.StandardButton.Discard:
+                return False
+        if self.job is not None:
+            if self.job.session is not None and not self.job.discard_requested.is_set():
+                try:
+                    self.job.session.cancel()
+                except Exception as exc:
+                    _message(self, "Could not clear the attempt", str(exc))
+                    return False
+            self.job.deleteLater()
+            self.job = None
+        if self.review:
+            self.pages.removeWidget(self.review)
+            self.review.deleteLater()
+            self.review = None
+        self.capture.reset()
+        return True
+
+    def discard(self):
+        if self._clear_attempt():
+            self.pages.setCurrentWidget(self.capture)
+
+    def retake(self):
+        # Return to source selection. Opening a camera still requires an explicit action.
+        self.discard()
+
+    def closeEvent(self, event):
+        if self.writer is not None or (self.job is not None and self.review is None):
+            self.closing = True
+            if self.writer is None:
+                self.job.stop_capture(True)
+                self.capture.set_stage("closing", "Closing source…")
+            event.ignore()
+            return
+        if not self._clear_attempt():
+            self.closing = False
+            event.ignore()
+            return
+        event.accept()
+
+
+def launch() -> int:
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    window = Window()
+    window.show()
+    return app.exec()
