@@ -48,14 +48,39 @@ def _peaks(y, x, slope, height, width):
     return result
 
 
-def _tubes(image: Image) -> list[_Tube]:
-    """Fit paired, nearly vertical silhouette edges and their common extent."""
-    ih, iw = image.shape[:2]
+def _search_area(image: Image, guide: Box | None) -> Box:
+    """Add background around the guide for edge votes, never for framing."""
+    h, w = image.shape[:2]
+    if guide is None:
+        return 0, 0, w, h
+    if (not isinstance(guide, tuple) or len(guide) != 4 or
+            any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in guide)):
+        raise ValueError("Guide must be an integer (x, y, width, height) in frame pixels.")
+    x, y, width, height = map(int, guide)
+    if (min(x, y) < 0 or min(width, height) <= 0 or
+            x + width > w or y + height > h):
+        raise ValueError("Guide must have positive dimensions and fit inside the frame.")
+    mx = max(10, round(.22 * width), round(.05 * height))
+    my = max(10, round(.08 * height))
+    x0, y0 = max(0, x - mx), max(0, y - my)
+    return x0, y0, min(w, x + width + mx) - x0, min(h, y + height + my) - y0
+
+
+def _tubes(image: Image, *, area: Box | None = None) -> list[_Tube]:
+    """Fit parallel edges inside a search area and return full-frame geometry."""
+    frame_h, frame_w = image.shape[:2]
+    guided = area is not None
+    ox, oy, iw, ih = area if guided else (0, 0, frame_w, frame_h)
+    crop = image[oy:oy+ih, ox:ox+iw]
     scale = min(1., 360. / ih)
     h, w = round(ih * scale), round(iw * scale)
-    if min(w, h) < 80:
+    if min(w, h) < (32 if guided else 80):
         return []
-    small = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(crop, (w, h), interpolation=cv2.INTER_AREA)
+    # A selected area supplies a location, never the tube's dimensions.
+    # Short containers can be nearly as wide as they are tall.
+    min_d, max_d = (7, min(w, h + 7)) if guided else (.052 * h, .30 * h)
+    min_height, min_aspect = (.19 * h, 1.) if guided else (.47 * h, 3.1)
     smooth = cv2.GaussianBlur(small, (3, 3), .8)
     rim = max(2, w // 24)
     borders = np.concatenate((smooth[:, :rim], smooth[:, -rim:]), axis=1)
@@ -77,7 +102,7 @@ def _tubes(image: Image) -> list[_Tube]:
         left = _peaks(ly, lx, slope, h, w)
         right = _peaks(ry, rx, slope, h, w)
         for a, b in product(left, right):
-            if not .052 * h < b - a < .30 * h:
+            if not min_d < b - a < max_d:
                 continue
             # Locate each edge in a narrow band around its predicted position.
             l = np.rint(a + slope * centres).astype(int)
@@ -107,17 +132,22 @@ def _tubes(image: Image) -> list[_Tube]:
             bounds = np.diff(np.r_[0, band[:, 0], 0].astype(int))
             for top, end in zip(np.flatnonzero(bounds == 1), np.flatnonzero(bounds == -1)):
                 height = end - top
-                if (height < .47 * h or not 3.1 < height / diam < 12 or
+                if (height < min_height or not min_aspect < height / diam < 12 or
                         support[top:end].sum() < .30 * height or abs(tilt) > .14):
                     continue
-                cx = (xmid + tilt * ((top + end - h) / 2)) / scale
+                cx = ox + (xmid + tilt * ((top + end - h) / 2)) / scale
                 diameter = diam / scale
                 pad = .65 * diameter + abs(tilt) * height / (2 * scale)
-                x0, x1 = max(0, int(cx - pad)), min(iw, int(np.ceil(cx + pad)))
-                y0, y1 = round(top / scale), min(ih, round(end / scale))
+                x0, x1 = max(0, int(cx - pad)), min(frame_w, int(np.ceil(cx + pad)))
+                y0, y1 = oy + round(top / scale), oy + min(ih, round(end / scale))
                 tube = _Tube(float(cx), float(tilt), diameter, y0, y1,
                              (x0, y0, x1 - x0, y1 - y0))
                 rank = support[top:end].sum() - 2 * np.std(ar - al)
+                if guided:
+                    # A wide guide can contain two upright tubes. Down-rank
+                    # cross-pairings of their outer edges over a background
+                    # gap so both actual silhouettes survive deduplication.
+                    rank *= hits[top:end].mean()
                 ranked.append((rank, tube))
     unique = []
     for _, tube in sorted(ranked, key=lambda pair: -pair[0]):
@@ -192,7 +222,7 @@ def _band_map(tube: _Tube, width: int, height: int, xoffset=0., yoffset=0.):
     return x.astype(np.float32), yy.astype(np.float32)
 
 
-def _bad_pixels(frame: Image, tube: _Tube, band: Image, ymap) -> np.ndarray:
+def _bad_pixels(frame: Image, tube: _Tube, band: Image, ymap, area: Box) -> np.ndarray:
     """Detect glaring highlights and occluders continuous with the outer hand."""
     gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
@@ -211,7 +241,8 @@ def _bad_pixels(frame: Image, tube: _Tube, band: Image, ymap) -> np.ndarray:
     for direction in (-1, 1):
         outer = np.rint(tube.axis(y) + direction * .61 * tube.diameter).astype(int)
         sample = frame[y, outer.clip(0, frame.shape[1]-1)].astype(np.int16)
-        background = frame[y, 0 if direction < 0 else -1].astype(np.int16)
+        border = area[0] if direction < 0 else area[0] + area[2] - 1
+        background = frame[y, border].astype(np.int16)
         foreign = np.max(np.abs(sample - background), axis=1) > 36
         similar = np.max(np.abs(work - sample[:, None]), axis=2) < 32
         bad |= similar & foreign[:, None]
@@ -242,6 +273,7 @@ class Tracker:
         self._left: _Anchor | None = None
         self._right: _Anchor | None = None
         self._tube: _Tube | None = None
+        self._guide: Box | None = None
         self._cap: np.ndarray | None = None
         self._paused = False
         self._seam = False
@@ -309,14 +341,14 @@ class Tracker:
             self._pose = _Anchor(signal, x, y)
         return x, y
 
-    def _paint(self, frame: Frame, tube: _Tube, x: float, y: float):
+    def _paint(self, frame: Frame, tube: _Tube, x: float, y: float, area: Box):
         cw, ch = self._width // _COLUMNS, self._height // _ROWS
         # Put the first visible landmark in the middle, away from the flat
         # image boundary. Negative positions wind in the opposite direction.
         centre = round(x) + self._width // 2
         xm, ym = _band_map(tube, self._width, self._height, x - round(x), y)
         band = cv2.remap(frame.image, xm, ym, cv2.INTER_LINEAR)
-        bad = _bad_pixels(frame.image, tube, band, ym)
+        bad = _bad_pixels(frame.image, tube, band, ym, area)
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
         edges = cv2.Laplacian(gray, cv2.CV_32F)
         blur = occluded = 0
@@ -367,23 +399,44 @@ class Tracker:
             self._views[view_slot] = (quality, view)
         return blur, occluded
 
-    def update(self, frame: Frame) -> Progress:
+    def update(self, frame: Frame, *, guide: Box | None = None) -> Progress:
+        """Limit detection to an optional movable (x, y, width, height) guide.
+
+        The guide and every reported location use original frame pixels.
+        Moving the guide never moves, rescales or clears the existing evidence.
+        """
+        image = frame.image
+        area = _search_area(image, guide)
         if self._lost:
             return self._reject()
-        image = frame.image
-        tubes = _tubes(image)
+        h, w = image.shape[:2]
+        if guide is None:
+            tubes = _tubes(image)
+        else:
+            gx, gy, gw, gh = map(int, guide)
+            # Background padding may contain another object. Only candidates
+            # in the selected area can contribute or cause an ambiguity.
+            tubes = [t for t in _tubes(image, area=area)
+                     if gx <= t.cx < gx + gw and gy <= (t.top + t.bottom) / 2 < gy + gh]
         if len(tubes) > 1:
             return self._pause("Show only the original tube in the frame.")
         if not tubes:
+            if guide is not None:
+                return self._pause("Fit the guide around one upright tube against a plain background.")
             return self._pause("Center one upright tube against a plain contrasting background.")
         tube = tubes[0]
-        h, w = image.shape[:2]
-        if (tube.top < .015*h or tube.bottom > .985*h or
+        if (tube.top <= 0 or tube.bottom >= h or
+                (guide is None and (tube.top < .015*h or tube.bottom > .985*h)) or
                 tube.box[0] <= 0 or tube.box[0] + tube.box[2] >= w):
             return self._pause("Move back to show the entire tube, cap to base.", tube.box)
-        if tube.height < .55*h or tube.diameter < 40:
+        if guide is not None:
+            radius = (tube.diameter + abs(tube.slope) * tube.height) / 2
+            if (tube.top < gy or tube.bottom > gy + gh or
+                    tube.cx - radius < gx or tube.cx + radius > gx + gw):
+                return self._pause("Expand or move the guide to include the whole tube.", tube.box)
+        if (guide is None and tube.height < .55*h) or tube.diameter < 40:
             return self._pause("Move closer and keep both ends visible.", tube.box)
-        if abs(tube.cx - w/2) > .17*w:
+        if guide is None and abs(tube.cx - w/2) > .17*w:
             return self._pause("Center the tube in the guide.", tube.box)
 
         # Gross silhouette or cap discontinuity invalidates this attempt.
@@ -394,12 +447,18 @@ class Tracker:
         color = np.median(cap.reshape(-1, 3), axis=0)
         if self._tube is not None:
             old = self._tube
+            # Compare in the camera coordinate system even while the guide
+            # moves. Do not let a drag substitute a similarly sized tube.
+            guided = guide is not None or self._guide is not None
             if (abs(tube.cx - old.cx) > old.diameter or
+                    (guided and abs(tube.top + tube.bottom - old.top - old.bottom) > old.height) or
                     abs(tube.height / old.height - 1) > .25 or
                     abs(tube.diameter / old.diameter - 1) > .30 or
                     np.linalg.norm((color - color.mean()) -
                                    (self._cap - self._cap.mean())) > 95):
                 return self._reject()
+            if guide != self._guide:
+                self._paused = True  # require a strong match to existing print
 
         if self._pose is None:
             self._width = _COLUMNS * max(5, round(np.pi * d / _COLUMNS))
@@ -415,8 +474,8 @@ class Tracker:
         if self._panorama is None:
             self._panorama = np.zeros((self._height, self._width, 3), np.uint8)
             self._cap = color
-        self._tube, self._paused = tube, False
-        blur, occluded = self._paint(frame, tube, *position)
+        self._tube, self._guide, self._paused = tube, guide, False
+        blur, occluded = self._paint(frame, tube, *position, area)
         if self._seam and np.all(self._scores > 0):
             cue = "Sidewall complete."
         elif occluded > 4:

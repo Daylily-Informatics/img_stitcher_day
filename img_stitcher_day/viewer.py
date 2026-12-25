@@ -5,17 +5,20 @@ import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ._viewer_jobs import CaptureJob, ExportJob
+from ._viewer_jobs import CaptureJob, ExportJob, RetrySaveJob
 from ._viewer_widgets import Evidence, Preview, WrapPreview
+from .bundle import CaptureReceipt
 from .session import Result
+from .settings import CONFIG_PATH, CaptureSettings, load_settings, save_settings
 
 _STYLE = """
 QWidget { font-size: 14px; color: #1e364b; }
@@ -107,6 +110,68 @@ _VIDEO = "Video (*.mp4 *.mov *.avi *.mkv *.m4v *.webm);;All files (*)"
 _PHOTO = "Cap photograph (*.png *.jpg *.jpeg *.bmp *.tiff);;All files (*)"
 
 
+class StorageDialog(QDialog):
+    def __init__(self, parent, settings: CaptureSettings | None):
+        super().__init__(parent)
+        self.setWindowTitle("Camera storage")
+        self.setMinimumWidth(480)
+        self.folder = settings.output if settings else None
+        self.settings = settings
+        layout = QVBoxLayout(self)
+        layout.addWidget(_label("Save each camera recording", "lead"))
+        self.mode = QComboBox()
+        self.mode.addItem("MP4 and every recorded frame as PNG", "frames")
+        self.mode.addItem("MP4 and selected tube evidence as PNG", "evidence")
+        self.mode.addItem("Temporary only • save manually in review", "temporary")
+        if settings is not None:
+            self.mode.setCurrentIndex(self.mode.findData(settings.images if self.folder else "temporary"))
+        layout.addWidget(self.mode)
+        self.choose = _button("Choose folder…", self._choose)
+        layout.addWidget(self.choose)
+        self.path = _label("", "lead")
+        self.path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.path)
+        self.note = _label("", "hint")
+        layout.addWidget(self.note)
+        layout.addWidget(_label(f"Configuration file\n{CONFIG_PATH}", "hint"))
+        self.apply = _button("Save settings", self._save, "go")
+        layout.addLayout(_row(_button("Cancel", self.reject), self.apply))
+        self.mode.currentIndexChanged.connect(self._refresh)
+        self._refresh()
+
+    def _refresh(self):
+        mode = self.mode.currentData()
+        self.choose.setEnabled(mode in {"frames", "evidence"})
+        self.path.setVisible(mode != "temporary")
+        self.path.setText(str(self.folder) if self.folder else "No folder chosen")
+        self.apply.setEnabled(mode == "temporary" or (mode is not None and self.folder is not None))
+        self.note.setText({
+            "frames": "Saves a full image for each video frame, including background. "
+                      "This can use substantial disk space. Use a private folder.",
+            "evidence": "Saves the MP4, selected tube views, crops and panorama when available. "
+                        "If no tube is detected, you may get only the MP4.",
+            "temporary": "No automatic saves. Save the recording in review to keep it.",
+        }[mode])
+
+    def _choose(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose a private camera folder")
+        if folder:
+            self.folder = Path(folder)
+            self._refresh()
+
+    def _save(self):
+        mode = self.mode.currentData()
+        try:
+            if mode == "temporary":
+                self.settings = save_settings(None, "evidence")
+            else:
+                self.settings = save_settings(self.folder, mode)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _message(self, "Cannot save camera settings", str(exc))
+            return
+        self.accept()
+
+
 class CapturePane(QWidget):
     def __init__(self, owner: Window):
         super().__init__()
@@ -114,6 +179,10 @@ class CapturePane(QWidget):
         self.profile: Path | None = None
         image, left = _card()
         self.preview = Preview()
+        self.preview.guide_changed.connect(self._guide_changed)
+        self.reset_guide = _button("Reset guide", self.preview.reset_guide)
+        self.reset_guide.setMaximumWidth(130)
+        self.guide_hint = _label("Drag inside the box to move it. Drag an edge or corner to resize.", "hint")
         self.strip = WrapPreview()
         self.recording = _label("", "lead", False)
         self.recording.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -123,6 +192,7 @@ class CapturePane(QWidget):
         self.gaps = _label("", "hint")
         left.addWidget(self.recording)
         left.addWidget(self.preview, 1)
+        left.addLayout(_row(self.guide_hint, self.reset_guide))
         left.addWidget(self.progress)
         left.addWidget(self.strip)
         left.addWidget(self.gaps)
@@ -138,17 +208,18 @@ class CapturePane(QWidget):
         form = QFormLayout()
         form.addRow("Camera index", self.camera)
         config.addLayout(form)
-        config.addWidget(_label(
-            "Use a webcam, USB camera or phone available to the system as a camera. "
-            "For a recorded mobile video, select the file instead.", "hint"))
+        self.storage: CaptureSettings | None = None
+        self.storage_label = _label("", "hint")
+        self.storage_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        config.addWidget(_button("Camera storage…", self._configure))
+        config.addWidget(self.storage_label)
         self.marked = QCheckBox("The cap has markings")
         self.marked.setToolTip("Require a separate, readable top view of this same tube.")
-        self.retain = QCheckBox("Include video in export")
+        self.retain = QCheckBox("Include video in scan export")
+        self._load_storage()
         config.addWidget(self.marked)
         config.addWidget(self.retain)
-        config.addWidget(_label(
-            "Camera clips stay temporary until export. You can change this choice in review. "
-            "Source files on disk stay unchanged.", "hint"))
+        self.retain.setToolTip("Add a copy to the reviewed scan bundle. Camera storage is separate.")
         self.profile_name = _label("No calibration profile selected", "hint")
         self.clear_profile = _button("Clear", self._clear_profile)
         self.clear_profile.setEnabled(False)
@@ -182,8 +253,8 @@ class CapturePane(QWidget):
         self.count = self.elapsed_ms = 0
         self.progress.setText("Readable sidewall  0%")
         self.gaps.setText("Amber marks missing areas. Keep rotating until every gap closes.")
-        self.set_stage("idle", "Use a plain, contrasting background. Fill about 55–90% of the "
-                               "frame height with one upright tube.")
+        self.set_stage("idle", "Use a plain contrasting background. You can move and resize "
+                               "the camera guide to fit your tube.")
 
     def _profile(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select tube profile", "", "JSON (*.json)")
@@ -197,7 +268,38 @@ class CapturePane(QWidget):
         self.profile_name.setText("No calibration profile selected")
         self.clear_profile.setEnabled(False)
 
+    def _load_storage(self):
+        try:
+            self.storage = load_settings()
+        except (ValueError, RuntimeError) as exc:
+            self.storage = None
+            self.storage_label.setText(str(exc))
+            return
+        self._show_storage()
+
+    def _show_storage(self):
+        if self.storage is None:
+            text = "Configure storage before using the camera."
+        elif self.storage.output is None:
+            text = "Temporary only. Save manually in review."
+        else:
+            mode = "every frame" if self.storage.images == "frames" else "selected evidence"
+            text = f"Auto-save MP4 and {mode} to\n{self.storage.output}"
+        self.storage_label.setText(text)
+        self.retain.setText("Also copy video into scan export" if self.storage and self.storage.output
+                            else "Include video in scan export")
+
+    def _configure(self):
+        dialog = StorageDialog(self, self.storage)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.storage = dialog.settings
+            self._show_storage()
+
     def _open(self):
+        if self.storage is None:
+            self._configure()
+        if self.storage is None:
+            return
         self.owner.start(self.camera.value(), None)
 
     def _file(self):
@@ -206,8 +308,16 @@ class CapturePane(QWidget):
             self.owner.start(None, Path(path))
 
     def _record(self):
+        guide = self.preview.guide_box()
+        if guide is None:
+            return
+        self.owner.job.set_guide(guide)
         self.record.setEnabled(False)
         self.owner.job.record_requested.set()
+
+    def _guide_changed(self, box):
+        if self.owner.job is not None and self.stage in {"preview", "recording"}:
+            self.owner.job.set_guide(box)
 
     def _photo(self):
         path, _ = QFileDialog.getOpenFileName(self, "Inspect one tube photo", "",
@@ -228,7 +338,7 @@ class CapturePane(QWidget):
 
     def _stop(self):
         self.owner.job.stop_capture(False)
-        self.set_stage("stopping", "Closing source and preparing the incomplete result.")
+        self.set_stage("stopping", "Closing the source and finishing the recording.")
 
     def _cancel(self):
         self.owner.job.stop_capture(True)
@@ -237,11 +347,16 @@ class CapturePane(QWidget):
     def set_stage(self, stage, cue):
         self.stage = stage
         camera = self.owner.job is not None and self.owner.job.camera is not None
+        editing = camera and stage in {"preview", "recording"}
+        self.preview.set_guide_visible(camera)
+        self.preview.set_editable(editing)
+        self.guide_hint.setVisible(editing)
+        self.reset_guide.setVisible(editing)
         self.owner.state.setText({
             "idle": "Ready", "opening": "Opening source", "preview": "Preview only",
             "recording": "Starting recording" if camera else "Reading video",
             "top": "Paused for cap", "still": "Cap photo", "analysis": "Analyzing",
-            "closing": "Discarding", "stopping": "Stopping",
+            "closing": "Discarding", "stopping": "Stopping", "saving": "Saving capture",
         }[stage])
         self._update_recording(camera)
         self.settings.setVisible(stage == "idle")
@@ -250,26 +365,29 @@ class CapturePane(QWidget):
         self.file.setVisible(stage == "idle")
         self.photo.setVisible(stage == "idle")
         self.record.setVisible(stage == "preview")
-        self.record.setEnabled(stage == "preview")
+        self.record.setEnabled(stage == "preview" and self.preview.guide_box() is not None)
         self.top.setVisible(stage in {"top", "still"})
         self.confirm.setVisible(stage in {"top", "still"})
         self.confirm.setChecked(False)
         self.top.setEnabled(False)
         self.top.setText("Choose cap photo…" if stage == "still" else "Capture top")
         self.stop.setVisible(stage in {"recording", "top", "still"})
-        self.cancel.setVisible(stage not in {"idle", "closing"})
+        self.cancel.setVisible(stage not in {"idle", "closing", "stopping", "saving"}
+                               and not (camera and stage == "analysis"))
         if stage == "top":
             cue += " Keep the same tube in frame during the turn."
         self.cue.setText(cue)
         help_text = ""
-        if stage == "preview":
-            help_text = "Choose Start recording to begin saving camera frames."
-        elif camera and stage in {"recording", "top"}:
-            help_text = (
-                "Sidewall coverage measures the tube scan. You can stop and review "
-                "even at 0%. Select Include video in export during review to keep the "
-                "clip. Cancel discards it."
-            )
+        if camera and stage in {"preview", "recording", "top"}:
+            auto = self.storage.output is not None
+            self.stop.setText("Stop and save" if auto else "Stop and review")
+            help_text = self.storage_label.text()
+            if stage == "preview":
+                help_text += "\nPreview only. Choose Start recording to begin."
+            else:
+                help_text += "\nYou can stop at 0% coverage. Cancel discards the clip."
+        elif not camera:
+            self.stop.setText("Stop and review")
         self.record_help.setText(help_text)
         self.record_help.setVisible(bool(help_text))
 
@@ -293,6 +411,8 @@ class CapturePane(QWidget):
         image, status, top, self.count, self.elapsed_ms = latest
         self._update_recording(self.owner.job.camera is not None and not top)
         self.preview.show_frame(image, status.box if status else None, top)
+        if self.stage == "preview" and not self.owner.job.record_requested.is_set():
+            self.record.setEnabled(True)
         if status is None or top:
             return
         if self.stage == "recording":
@@ -341,6 +461,16 @@ class ReviewPane(QWidget):
 
         right, controls = _card()
         controls.addWidget(_label("Tube scan complete" if complete else "Tube scan incomplete", "lead"))
+        self.video_path: Path | None = None
+        self.save_video = _button("Save video…", owner.save_video, "go")
+        self.video_location = _label("Temporary recording. Save it before leaving review.", "warning")
+        self.video_location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.show_folder = _button("Open video folder", self._open_video_folder)
+        self.show_folder.hide()
+        self.retry_save = _button("Retry saving video and images…", owner.retry_save, "go")
+        self.save_failure = _label("", "warning")
+        self.retry_save.hide()
+        self.save_failure.hide()
         self.retain = QCheckBox("Include video in export")
         if result.has_recording:
             count = result.metadata.get("frames")
@@ -353,6 +483,17 @@ class ReviewPane(QWidget):
             controls.addWidget(_label("   •   ".join(parts), "state"))
             self.retain.setChecked(result.include_recording)
             self.retain.toggled.connect(result.set_include_recording)
+        controls.addWidget(self.save_failure)
+        controls.addWidget(self.retry_save)
+        controls.addWidget(self.video_location)
+        controls.addWidget(self.save_video)
+        controls.addWidget(self.show_folder)
+        self.video_location.setVisible(result.has_recording)
+        self.save_video.setVisible(result.has_recording)
+        if owner.job.receipt is not None:
+            self.capture_saved(owner.job.receipt)
+        elif owner.job.save_error:
+            self.capture_failed(owner.job.save_error)
         controls.addWidget(self.retain)
         self.retain.setVisible(result.has_recording)
         controls.addWidget(self.save)
@@ -396,6 +537,32 @@ class ReviewPane(QWidget):
         self.choice.currentIndexChanged.connect(self._show_source)
         self.table.currentCellChanged.connect(self._select)
         self._list_images([])
+
+    def capture_failed(self, error: str):
+        self.save_failure.setText(f"Automatic save failed. {error}\nChoose a folder to retry before leaving review.")
+        self.save_failure.show()
+        self.retry_save.show()
+
+    def capture_saved(self, receipt: CaptureReceipt):
+        self.save_failure.hide()
+        self.retry_save.hide()
+        self.video_saved(receipt.video)
+        self.show_folder.setText("Open capture folder")
+        self.retain.setText("Also copy video into scan export")
+        self.video_location.setText(f"Saved MP4 and {receipt.image_count:,} PNG images\n{receipt.video.parent}")
+
+    def video_saved(self, path: Path):
+        self.video_path = path
+        self.video_location.setStyleSheet("color: #075c51; background: #d5f3e9;")
+        self.video_location.setText(f"Video saved to {path}")
+        self.video_location.setToolTip(str(path))
+        self.save_video.hide()
+        self.show_folder.show()
+
+    def _open_video_folder(self):
+        folder = self.video_path.parent
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            _message(self, "Could not open the video folder", str(folder))
 
     def _list_images(self, regions):
         self.choice.blockSignals(True)
@@ -478,11 +645,11 @@ class ReviewPane(QWidget):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Tube capture")
+        self.setWindowTitle("Tube capture • Adjustable guide")
         self.resize(1160, 770)
         self.setStyleSheet(_STYLE)
         self.job: CaptureJob | None = None
-        self.writer: ExportJob | None = None
+        self.writer: ExportJob | RetrySaveJob | None = None
         self.review: ReviewPane | None = None
         self.closing = False
         self.saved = False
@@ -511,7 +678,8 @@ class Window(QMainWindow):
             return
         self.saved = False
         self.job = CaptureJob(camera, video, self.capture.marked.isChecked(),
-                              self.capture.retain.isChecked(), self.capture.profile, photo)
+                              self.capture.retain.isChecked(), self.capture.profile, photo,
+                              self.capture.storage if camera is not None else None)
         self.capture.set_stage("opening", "Opening your selected source…")
         try:
             self.job.prepare()
@@ -520,6 +688,7 @@ class Window(QMainWindow):
             self._finished()
             return
         self.job.stage_changed.connect(self._stage_changed)
+        self.job.frame_saved.connect(self._frame_saved)
         self.job.finished.connect(self._finished)
         self.timer.start(33)
         self.job.start()
@@ -527,6 +696,9 @@ class Window(QMainWindow):
     def _stage_changed(self, stage, cue):
         if self.job is not None and not self.job.discard_requested.is_set():
             self.capture.set_stage(stage, cue)
+
+    def _frame_saved(self, count, total):
+        self.state.setText(f"Saving frames   {count:,} / {total:,}")
 
     def _finished(self):
         self.timer.stop()
@@ -553,19 +725,45 @@ class Window(QMainWindow):
 
     def export(self):
         directory = QFileDialog.getExistingDirectory(self, "Choose the parent folder for a new export")
+        if directory:
+            self._write(ExportJob(self.job.result, Path(directory)))
+
+    def save_video(self):
+        directory = QFileDialog.getExistingDirectory(self, "Choose a private folder for the MP4")
         if not directory:
             return
+        self._write(ExportJob(self.job.result, Path(directory), video_only=True))
+
+    def retry_save(self):
+        directory = QFileDialog.getExistingDirectory(self, "Choose a folder for this capture only")
+        if directory:
+            self._write(RetrySaveJob(self.job, Path(directory)))
+
+    def _write(self, writer: ExportJob | RetrySaveJob):
         self.review.setEnabled(False)
-        self.writer = ExportJob(self.job.result, Path(directory))
+        self.writer = writer
+        self._before_save = self.state.text()
         self.state.setText("Saving locally")
         self.writer.finished.connect(self._exported)
         self.writer.start()
 
     def _exported(self):
         self.review.setEnabled(True)
-        if self.writer.error:
-            self.state.setText("Export failed")
-            _message(self, "Could not export", self.writer.error)
+        if isinstance(self.writer, RetrySaveJob):
+            self.state.setText(self._before_save)
+            if self.writer.error:
+                self.closing = False
+                self.review.capture_failed(self.writer.error)
+            else:
+                self.review.capture_saved(self.job.receipt)
+        elif self.writer.error:
+            self.closing = False
+            self.state.setText(self._before_save)
+            title = "Could not save video" if self.writer.video_only else "Could not export scan"
+            _message(self, title, self.writer.error)
+        elif self.writer.video_only:
+            self.state.setText(self._before_save)
+            self.review.video_saved(self.writer.path)
         else:
             self.saved = True
             self.state.setText("Accepted" if self.job.result.state == "complete" else "Saved incomplete")
@@ -573,10 +771,11 @@ class Window(QMainWindow):
             self.review.edit.setEnabled(False)
             self.review.retain.setEnabled(False)
             destination = self.writer.path.absolute()
-            if self.review.retain.isChecked():
-                message = f"Video saved to {destination / 'capture.mp4'}"
-            else:
-                message = f"Saved to {destination}\nNo video included in this export."
+            if self.review.retain.isChecked() and self.review.video_path is None:
+                self.review.video_saved(destination / "capture.mp4")
+            message = f"Scan saved to {destination}"
+            if self.job.result.has_recording and not self.review.retain.isChecked():
+                message += "\nThis scan export excludes the video."
             self.review.location.setText(message)
             self.review.location.setToolTip(message)
             self.review.location.show()
@@ -586,9 +785,20 @@ class Window(QMainWindow):
             self.close()
 
     def _clear_attempt(self) -> bool:
-        if self.review and not self.saved:
+        review = self.review
+        temporary = review and review.result.has_recording and review.video_path is None
+        if review and (not self.saved or temporary or self.job.save_error):
+            unsaved = []
+            if not self.saved:
+                unsaved.append("The scan readings have not been exported.")
+            if self.job.save_error:
+                unsaved.append("Automatic saving failed. Cancel to retry saving the video and images.")
+            if temporary:
+                unsaved.append("The temporary video will be lost. To keep it, choose Cancel, then Save video.")
+            elif review.video_path is not None:
+                unsaved.append(f"Your saved video will stay at {review.video_path}.")
             choice = QMessageBox.question(
-                self, "Discard this attempt?", "The unsaved readings and temporary recording will be lost.",
+                self, "Discard unsaved work?", "\n".join(unsaved),
                 QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel)
             if choice != QMessageBox.StandardButton.Discard:
@@ -618,6 +828,14 @@ class Window(QMainWindow):
         self.discard()
 
     def closeEvent(self, event):
+        if (self.job is not None and self.review is None and self.job.record_requested.is_set()
+                and not self.job.discard_requested.is_set()):
+            # A window close during a recording is a request to stop, not a discard.
+            self.job.stop_capture(False)
+            if self.capture.stage in {"preview", "recording", "top"}:
+                self.capture.set_stage("stopping", "Stopping the camera for review.")
+            event.ignore()
+            return
         if self.writer is not None or (self.job is not None and self.review is None):
             self.closing = True
             if self.writer is None:
@@ -636,4 +854,6 @@ def launch() -> int:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     window = Window()
     window.show()
+    if window.capture.storage is None:
+        QTimer.singleShot(0, window.capture._configure)
     return app.exec()

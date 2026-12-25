@@ -9,9 +9,11 @@ from threading import Event, Lock
 import cv2
 from PySide6.QtCore import QThread, Signal
 
+from .bundle import CaptureReceipt
 from .estimates import validate_profile
-from .models import Image, Progress
+from .models import Box, Image, Progress
 from .session import Result, Session, inspect_photo
+from .settings import CaptureSettings
 from .sources import Source, load_photo
 
 PreviewFrame = tuple[Image, Progress | None, bool, int, int]
@@ -19,9 +21,11 @@ PreviewFrame = tuple[Image, Progress | None, bool, int, int]
 
 class CaptureJob(QThread):
     stage_changed = Signal(str, str)
+    frame_saved = Signal(int, int)
 
     def __init__(self, camera: int | None, video: Path | None, marked: bool,
-                 retain: bool, profile: Path | None, photo: Path | None = None):
+                 retain: bool, profile: Path | None, photo: Path | None = None,
+                 settings: CaptureSettings | None = None):
         super().__init__()
         self.camera = camera
         self.video = video
@@ -29,6 +33,9 @@ class CaptureJob(QThread):
         self.marked = marked
         self.retain = retain
         self.profile = profile
+        self.settings = settings
+        self.receipt: CaptureReceipt | None = None
+        self.save_error = ""
         self._calibration: dict | None = None
         self._mac_camera: Source | None = None
         self.record_requested = Event()
@@ -41,6 +48,11 @@ class CaptureJob(QThread):
         self.error = ""
         self._lock = Lock()
         self._latest: PreviewFrame | None = None
+        self._guide: Box | None = None
+
+    def set_guide(self, guide: Box):
+        with self._lock:
+            self._guide = guide
 
     def stop_capture(self, discard: bool):
         if discard:
@@ -85,6 +97,8 @@ class CaptureJob(QThread):
 
     def prepare(self):
         """Run on the GUI thread before transferring capture to the worker."""
+        if self.camera is not None and self.settings is None:
+            raise ValueError("Configure camera storage before opening the preview.")
         if self.profile is not None:
             profile = json.loads(self.profile.read_text(encoding="utf-8"))
             if not isinstance(profile, dict):
@@ -111,7 +125,8 @@ class CaptureJob(QThread):
             source = Source(camera=self.camera, video=self.video)
         try:
             if live:
-                self.stage_changed.emit("preview", "Center one upright tube. Keep the cap and base in view.")
+                self.stage_changed.emit("preview", "Fit the guide around one upright tube. "
+                                        "Leave a little space around the cap, walls and base.")
             while not self.stop_requested.is_set():
                 try:
                     pair = source.read()
@@ -143,7 +158,9 @@ class CaptureJob(QThread):
                     status = self.session.capture_cap(frame, time_ms)
                     self._publish(frame, status, True)
                 else:
-                    status = self.session.submit(frame, time_ms)
+                    with self._lock:
+                        guide = self._guide
+                    status = self.session.submit(frame, time_ms, guide=guide)
                     if self.session.frame_count == 1:
                         self.stage_changed.emit("recording", status.cue)
                     self._publish(frame, status)
@@ -163,7 +180,20 @@ class CaptureJob(QThread):
             return
         if self.session.state in {"recording", "awaiting_cap"}:
             self.session.stop()
-        self.stage_changed.emit("analysis", "Camera closed. Reading the label and estimating visible contents.")
+        cue = "Reading the label and estimating visible contents."
+        if live and self.settings.output is not None:
+            self.stage_changed.emit("saving", f"Saving video and images to {self.settings.output}")
+            try:
+                self.receipt = self.session.save_capture(
+                    self.settings.output, images=self.settings.images,
+                    on_frame=lambda count: self.frame_saved.emit(count, self.session.frame_count),
+                )
+                cue = f"Saved to {self.receipt.video.parent}. {cue}"
+            except Exception as exc:
+                # Keep the session alive for an explicit retry from review.
+                self.save_error = str(exc) or type(exc).__name__
+                cue = "Automatic save failed. Keep this window open and retry from review."
+        self.stage_changed.emit("analysis", cue)
         self.result = self.session.result()
 
     def run(self):
@@ -171,6 +201,8 @@ class CaptureJob(QThread):
             self._collect()
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
+            if self.receipt is not None:
+                self.error += f" Video and {self.receipt.image_count} images saved in {self.receipt.video.parent}."
         finally:
             if self.session is not None and (self.discard_requested.is_set() or self.error):
                 try:
@@ -180,16 +212,38 @@ class CaptureJob(QThread):
 
 
 class ExportJob(QThread):
-    def __init__(self, result: Result, directory: Path):
+    def __init__(self, result: Result, directory: Path, *, video_only: bool = False):
         super().__init__()
         self.result = result
         self.directory = directory
+        self.video_only = video_only
         self.path: Path | None = None
         self.error = ""
 
     def run(self):
         try:
+            if self.video_only:
+                self.path = self.result.save_video(self.directory)
+                return
             save = self.result.accept if self.result.state == "complete" else self.result.export
             self.path = save(self.directory)
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
+
+
+class RetrySaveJob(QThread):
+    """Retry the same stopped capture in an explicitly selected folder."""
+
+    def __init__(self, job: CaptureJob, directory: Path):
+        super().__init__()
+        self.job = job
+        self.directory = directory
+        self.error = ""
+
+    def run(self):
+        try:
+            self.job.receipt = self.job.session.save_capture(
+                self.directory, images=self.job.settings.images)
+            self.job.save_error = ""
+        except Exception as exc:
+            self.error = self.job.save_error = str(exc) or type(exc).__name__

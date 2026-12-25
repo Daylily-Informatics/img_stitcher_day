@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QWidget
 
 from .models import Box, Image, Progress
@@ -24,20 +24,177 @@ def _fitted(image: QImage, area: QRectF) -> QRectF:
 
 
 class Preview(QWidget):
-    """Camera framing guide in the same unmirrored orientation as the recorded image."""
+    """Edit the tube region in image space, independently of the widget's letterboxing."""
+
+    guide_changed = Signal(object)
+    _cursors = {
+        "nw": Qt.CursorShape.SizeFDiagCursor, "se": Qt.CursorShape.SizeFDiagCursor,
+        "ne": Qt.CursorShape.SizeBDiagCursor, "sw": Qt.CursorShape.SizeBDiagCursor,
+        "n": Qt.CursorShape.SizeVerCursor, "s": Qt.CursorShape.SizeVerCursor,
+        "e": Qt.CursorShape.SizeHorCursor, "w": Qt.CursorShape.SizeHorCursor,
+        "move": Qt.CursorShape.OpenHandCursor,
+    }
 
     def __init__(self):
         super().__init__()
         self.setMinimumSize(330, 245)
+        self.setMouseTracking(True)
+        self._editable = False
+        self._guide_visible = True
+        # Coordinates are fractions of the source, never the surrounding widget.
+        self._selection: QRectF | None = None
+        self._drag: tuple[str, QPointF, QRectF] | None = None
+        self._draft: QRectF | None = None
         self.reset()
 
     def reset(self):
+        self._end_drag()
         self.image = QImage()
         self.box = None
         self.top = False
         self.update()
 
+    def _end_drag(self):
+        self._drag = None
+        self._draft = None
+        self.unsetCursor()
+
+    def set_editable(self, editable: bool):
+        self._editable = editable
+        if not editable:
+            self._end_drag()
+        self.update()
+
+    def set_guide_visible(self, visible: bool):
+        self._guide_visible = visible
+        if not visible:
+            self._end_drag()
+        self.update()
+
+    def reset_guide(self):
+        self._end_drag()
+        self._selection = None
+        self.update()
+        box = self.guide_box()
+        if box is not None:
+            self.guide_changed.emit(box)
+
+    def _region(self) -> QRectF:
+        region = self._selection
+        if region is None:
+            width = min(0.92, 0.5 * self.image.height() / self.image.width())
+            region = QRectF((1 - width) / 2, 0.075, width, 0.85)
+        # A previously chosen region may be too small on a lower-resolution source.
+        w = min(1., max(region.width(), 48 / self.image.width()))
+        h = min(1., max(region.height(), 64 / self.image.height()))
+        left = max(0., min(region.center().x() - w / 2, 1. - w))
+        top = max(0., min(region.center().y() - h / 2, 1. - h))
+        return QRectF(left, top, w, h)
+
+    def guide_box(self) -> Box | None:
+        """Return the committed region as an (x, y, width, height) source-pixel box."""
+        if self.image.isNull():
+            return None
+        region = self._region()
+        w, h = self.image.width(), self.image.height()
+        left = max(0, min(w - 1, round(region.left() * w)))
+        top = max(0, min(h - 1, round(region.top() * h)))
+        right = min(w, max(left + 48, round(region.right() * w)))
+        bottom = min(h, max(top + 64, round(region.bottom() * h)))
+        return left, top, right - left, bottom - top
+
+    def _guide(self, rect: QRectF) -> QRectF:
+        region = self._draft if self._draft is not None else self._region()
+        return QRectF(rect.left() + region.left() * rect.width(),
+                      rect.top() + region.top() * rect.height(),
+                      region.width() * rect.width(), region.height() * rect.height())
+
+    @staticmethod
+    def _relative(pos: QPointF, rect: QRectF) -> QPointF:
+        return QPointF((pos.x() - rect.x()) / rect.width(), (pos.y() - rect.y()) / rect.height())
+
+    @staticmethod
+    def _handles(guide: QRectF) -> dict[str, QPointF]:
+        x, y = guide.center().x(), guide.center().y()
+        return {
+            "nw": guide.topLeft(), "ne": guide.topRight(),
+            "sw": guide.bottomLeft(), "se": guide.bottomRight(),
+            "n": QPointF(x, guide.top()), "s": QPointF(x, guide.bottom()),
+            "w": QPointF(guide.left(), y), "e": QPointF(guide.right(), y),
+        }
+
+    def _hit(self, pos: QPointF) -> str | None:
+        if self.image.isNull() or not self._editable or not self._guide_visible or self.top:
+            return None
+        rect = _fitted(self.image, QRectF(self.rect()))
+        guide = self._guide(rect)
+        margin = min(10., guide.width() / 3, guide.height() / 3)
+        if not guide.adjusted(-margin, -margin, margin, margin).contains(pos):
+            return None
+        vertical = ("n" if abs(pos.y() - guide.top()) <= margin else
+                    "s" if abs(pos.y() - guide.bottom()) <= margin else "")
+        horizontal = ("w" if abs(pos.x() - guide.left()) <= margin else
+                      "e" if abs(pos.x() - guide.right()) <= margin else "")
+        if vertical or horizontal:
+            return vertical + horizontal
+        return "move" if guide.contains(pos) else None
+
+    def mousePressEvent(self, event):
+        handle = self._hit(event.position())
+        if handle is None or event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        rect = _fitted(self.image, QRectF(self.rect()))
+        self._drag = handle, self._relative(event.position(), rect), self._region()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor if handle == "move" else self._cursors[handle])
+        event.accept()
+
+    def _drag_to(self, pos: QPointF):
+        handle, anchor, start = self._drag
+        rect = _fitted(self.image, QRectF(self.rect()))
+        delta = self._relative(pos, rect) - anchor
+        box = QRectF(start)
+        if handle == "move":
+            box.moveLeft(max(0., min(start.left() + delta.x(), 1. - start.width())))
+            box.moveTop(max(0., min(start.top() + delta.y(), 1. - start.height())))
+        else:
+            # Keep the opposing edge fixed and leave room to grab the handles.
+            min_w = min(start.width(), max(48 / self.image.width(), 30 / rect.width()))
+            min_h = min(start.height(), max(64 / self.image.height(), 30 / rect.height()))
+            if "w" in handle:
+                box.setLeft(max(0., min(start.left() + delta.x(), start.right() - min_w)))
+            if "e" in handle:
+                box.setRight(min(1., max(start.right() + delta.x(), start.left() + min_w)))
+            if "n" in handle:
+                box.setTop(max(0., min(start.top() + delta.y(), start.bottom() - min_h)))
+            if "s" in handle:
+                box.setBottom(min(1., max(start.bottom() + delta.y(), start.top() + min_h)))
+        self._draft = box
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None:
+            self._drag_to(event.position())
+        else:
+            self.setCursor(self._cursors.get(self._hit(event.position()), Qt.CursorShape.ArrowCursor))
+
+    def mouseReleaseEvent(self, event):
+        if self._drag is None or event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        self._drag_to(event.position())
+        changed = self._draft != self._region()
+        if changed:
+            self._selection = self._draft
+        self._end_drag()
+        self.setCursor(self._cursors.get(self._hit(event.position()), Qt.CursorShape.ArrowCursor))
+        if changed:
+            self.guide_changed.emit(self.guide_box())
+        event.accept()
+
     def show_frame(self, image: Image, box: Box | None, top: bool):
+        if top != self.top:
+            self._end_drag()
         self.image = _pixels(image)
         self.box, self.top = box, top
         self.update()
@@ -54,20 +211,32 @@ class Preview(QWidget):
                 return
             rect = _fitted(self.image, area)
             p.drawImage(rect, self.image)
-            h = rect.height() * 0.83
-            guide = QRectF(0, 0, h * 0.23, h)
-            guide.moveCenter(rect.center())
-            p.setPen(QPen(QColor("#f1f8ff"), 2, Qt.PenStyle.DashLine))
             if self.top:
                 radius = min(rect.width(), rect.height()) * 0.23
+                p.setPen(QPen(QColor("#f1f8ff"), 2, Qt.PenStyle.DashLine))
                 p.drawEllipse(rect.center(), radius, radius)
             else:
-                p.drawRoundedRect(guide, 12, 12)
                 if self.box is not None:
                     x, y, w, h = self.box
                     scale = rect.width() / self.image.width()
                     p.setPen(QPen(QColor("#5affcc"), 2))
                     p.drawRect(QRectF(rect.x() + x * scale, rect.y() + y * scale, w * scale, h * scale))
+                if not self._guide_visible:
+                    return
+                guide = self._guide(rect)
+                shade = QPainterPath()
+                shade.setFillRule(Qt.FillRule.OddEvenFill)
+                shade.addRect(rect)
+                shade.addRect(guide)
+                p.fillPath(shade, QColor(10, 25, 42, 110))
+                for color, stroke in (("#142433", 4), ("#ffdc77", 2)):
+                    p.setPen(QPen(QColor(color), stroke))
+                    p.drawRect(guide)
+                if self._editable:
+                    p.setPen(QPen(QColor("#142433"), 2))
+                    p.setBrush(QColor("#ffdc77"))
+                    for handle in self._handles(guide).values():
+                        p.drawRoundedRect(QRectF(handle.x() - 5, handle.y() - 5, 10, 10), 2, 2)
 
 
 class WrapPreview(QWidget):

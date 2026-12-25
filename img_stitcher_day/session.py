@@ -1,6 +1,7 @@
 """The local capture lifecycle shared by GUI, CLI and Python callers."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -10,9 +11,9 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from .bundle import Result, timestamp
+from .bundle import CaptureReceipt, Result, _save_capture, timestamp
 from .estimates import estimate, validate_profile
-from .models import Frame, Image, Progress, Reconstruction
+from .models import Box, Frame, Image, Progress, Reconstruction
 from .reading import read_label
 from .sources import Recorder
 from .vision import Tracker, photo_view
@@ -39,6 +40,10 @@ class Session:
         self._retain = retain_video
         self._review_recording = review_recording
         self._tracker = Tracker()
+        self._reconstruction: Reconstruction | None = None
+        self._saved_capture: CaptureReceipt | None = None
+        self._guide: Box | None = None
+        self._guide_changes: list[dict] = []
         self._state = "new"
         self._reason = ""
         self._progress = Progress(0., "Center one upright tube.", gaps=[(0., 360.)])
@@ -112,12 +117,16 @@ class Session:
         self._count += 1
         return frame
 
-    def submit(self, image: Image, time_ms: int) -> Progress:
+    def submit(self, image: Image, time_ms: int, *, guide: Box | None = None) -> Progress:
+        """Guide detection in full-image pixels, preserving the entire recording."""
         if self._state != "recording":
             raise RuntimeError(f"Cannot submit a side view while {self._state}.")
         try:
             frame = self._frame(image, time_ms)
-            self._progress = self._tracker.update(frame)
+            self._progress = self._tracker.update(frame, guide=guide)
+            if guide != self._guide:
+                self._guide = guide
+                self._guide_changes.append({"frame": frame.index, "time_ms": frame.time_ms, "box": guide})
             if self._progress.lost:
                 self.stop(self._progress.cue)
             elif self._progress.complete:
@@ -179,15 +188,32 @@ class Session:
         self._progress = replace(self._progress, complete=False, cue=self._reason)
         self._close_recording()
 
+    def _reconstruct(self) -> Reconstruction:
+        if self._reconstruction is None:
+            self._reconstruction = self._tracker.finish()
+        return self._reconstruction
+
+    def save_capture(self, directory: Path, *, images: str,
+                     on_frame: Callable[[int], None] | None = None) -> CaptureReceipt:
+        """After camera stop, save video and images independently of review and OCR."""
+        if self.state not in {"complete", "incomplete"} or self._recording is None:
+            raise RuntimeError("Stop a session with an available recording before saving.")
+        if self._saved_capture is not None:
+            raise RuntimeError(f"Capture already saved to {self._saved_capture.video.parent}")
+        self._saved_capture = _save_capture(
+            directory, self.attempt, self._recording, self._images(self._reconstruct()), images, on_frame,
+        )
+        return self._saved_capture
+
     def result(self) -> Result:
         """Analyze once after the source is closed. Failed channels stay explicit."""
         if self._state not in {"complete", "incomplete"}:
             raise RuntimeError("Stop capture before requesting a result.")
         if self._result is not None:
             return self._result
-        return self._analyze(self._tracker.finish())
+        return self._analyze(self._reconstruct())
 
-    def _analyze(self, reconstruction: Reconstruction) -> Result:
+    def _images(self, reconstruction: Reconstruction) -> dict[str, Image]:
         images = dict(reconstruction.images)
         if reconstruction.panorama is not None:
             images["panorama"] = reconstruction.panorama
@@ -195,6 +221,10 @@ class Session:
             images[view.key] = view.image
         if self._cap is not None:
             images["cap"] = self._cap.image
+        return images
+
+    def _analyze(self, reconstruction: Reconstruction) -> Result:
+        images = self._images(reconstruction)
         errors: dict[str, str] = {}
         observations = []
         if reconstruction.views or reconstruction.panorama is not None:
@@ -217,6 +247,7 @@ class Session:
                 "time_ms": self._cap.time_ms,
             },
             "profile": self._profile,
+            "guide_changes": self._guide_changes,
             "views": {v.key: {"frame": v.index, "time_ms": v.time_ms, "box": v.source_box}
                       for v in reconstruction.views},
         }
@@ -238,6 +269,7 @@ class Session:
             self._recording = None
             self._cap = None
             self._tracker = None
+            self._reconstruction = None
             self._progress = Progress(0., "Cancelled")
             if self._result is not None:
                 self._result._discarded = True

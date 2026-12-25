@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,10 +13,66 @@ from pathlib import Path
 import cv2
 
 from .models import Image, Observation, Patch, Progress
+from .sources import Source
 
 
 def timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _save_video(recording: Path, target: Path) -> Path:
+    """Keep one private MP4 without touching the review or any earlier file."""
+    with recording.open("rb") as source:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                shutil.copyfileobj(source, output)
+        except Exception:
+            target.unlink()
+            raise
+    return target
+
+
+@dataclass(frozen=True)
+class CaptureReceipt:
+    video: Path
+    image_count: int
+
+
+def _write_image(target: Path, image: Image) -> None:
+    if not cv2.imwrite(str(target), image):
+        raise OSError(f"Cannot save image to {target}")
+
+
+def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[str, Image],
+                  mode: str, on_frame: Callable[[int], None] | None) -> CaptureReceipt:
+    """Publish video and stills together without a scan acceptance or OCR prerequisite."""
+    if mode not in {"frames", "evidence"}:
+        raise ValueError("Select frames or evidence for saved images.")
+    root = Path(directory).expanduser().absolute()
+    target = root / f"tube-{attempt}"
+    count = 0
+    with tempfile.TemporaryDirectory(prefix=".tube-", dir=root) as work:
+        stage = Path(work) / "capture"
+        stage.mkdir(mode=0o700)
+        _save_video(recording, stage / "capture.mp4")
+        if mode == "frames":
+            frames = stage / "frames"
+            frames.mkdir(mode=0o700)
+            # Extract the exact recorded sequence after stop, off the capture loop.
+            with Source(video=recording) as clip:
+                while (pair := clip.read()) is not None:
+                    frame, _ = pair
+                    _write_image(frames / f"frame-{count}.png", frame)
+                    count += 1
+                    if on_frame is not None:
+                        on_frame(count)
+        for name, image in images.items():
+            if mode == "evidence" or name in {"panorama", "cap"}:
+                _write_image(stage / f"{name}.png", image)
+                count += 1
+        stage.rename(target)
+    return CaptureReceipt(target / "capture.mp4", count)
 
 
 @dataclass
@@ -50,6 +108,13 @@ class Result:
     @property
     def include_recording(self) -> bool:
         return self.has_recording and self._include_recording
+
+    def save_video(self, directory: Path) -> Path:
+        """Save the MP4 separately, including after a scan-only export."""
+        if not self.has_recording:
+            raise RuntimeError("There is no recording to save.")
+        target = Path(directory).expanduser().absolute() / f"tube-{self.attempt}.mp4"
+        return _save_video(self._video, target)
 
     def set_include_recording(self, include: bool) -> None:
         """Choose whether to keep the temporary recording in the next export."""
@@ -120,8 +185,7 @@ class Result:
             for key, image in self.images.items():
                 if not key or Path(key).name != key:
                     raise ValueError("Invalid evidence image key.")
-                if not cv2.imwrite(str(stage / manifest["images"][key]), image):
-                    raise OSError("Cannot save an evidence image.")
+                _write_image(stage / manifest["images"][key], image)
             if manifest["recording"] is not None:
                 shutil.copyfile(self._video, stage / manifest["recording"])
             (stage / "result.json").write_text(

@@ -10,6 +10,7 @@ import cv2
 
 from .aws import register_commands
 from .session import Session, inspect_photo
+from .settings import CONFIG_PATH, save_settings
 from .sources import Source, load_photo
 
 
@@ -19,6 +20,22 @@ def _view(_args) -> int:
     except ImportError as exc:
         raise RuntimeError("The desktop viewer requires the viewer dependencies.") from exc
     return launch()
+
+
+def _configure(args) -> int:
+    if args.temporary:
+        if args.images is not None:
+            raise ValueError("--temporary cannot be combined with --images.")
+        # Temporary mode saves neither frames nor evidence automatically.
+        settings = save_settings(None, "evidence")
+    else:
+        if args.images is None:
+            raise ValueError("--output requires --images frames or --images evidence.")
+        settings = save_settings(args.output, args.images)
+    print(json.dumps({"config": str(CONFIG_PATH), "temporary": settings.output is None,
+                      "output": str(settings.output) if settings.output is not None else None,
+                      "images": settings.images if settings.output is not None else None}))
+    return 0
 
 
 def _profile(args):
@@ -86,6 +103,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tube-scan", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("view", help="Open the local capture and review window").set_defaults(handler=_view)
+    configure = sub.add_parser("configure", allow_abbrev=False,
+                               help="Set viewer autosave options or choose temporary capture")
+    configure.set_defaults(handler=_configure)
+    destination = configure.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", type=Path, help="Existing absolute folder for video and images")
+    destination.add_argument("--temporary", action="store_true", help="Disable automatic saving")
+    configure.add_argument("--images", choices=("frames", "evidence"),
+                           help="Save every frame or selected evidence images with the video")
     scan = sub.add_parser("scan", help="Record one guided turn or analyze one local clip")
     scan.set_defaults(handler=_scan)
     source = scan.add_mutually_exclusive_group(required=True)
