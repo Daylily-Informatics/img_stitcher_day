@@ -105,6 +105,19 @@ def _printed_mark(candidate: _Candidate, parent: _Candidate) -> bool:
             and left <= x and x+w <= left+width)
 
 
+def labels_in_guide(image, guide: Box | None) -> list[_Candidate]:
+    """Detect inside the guide, then express all evidence in camera coordinates."""
+    if guide is None:
+        return _labels(image)
+    x, y, w, h = guide
+
+    def translate(box):
+        return x + box[0], y + box[1], box[2], box[3]
+
+    return [_Candidate(translate(c.cap), translate(c.box), c.color, c.score)
+            for c in _labels(image[y:y+h, x:x+w])]
+
+
 _HUE_TABLE = _hue(np.arange(256)).astype(np.uint8)
 _KERNEL = np.ones((5, 5), np.uint8)
 _STILL_MS = 125  # eight opportunities per second, independent of input fps
@@ -122,7 +135,8 @@ def _same_observation(label: LabelView, full: View) -> bool:
 class LabelTrack:
     """Keep sharp crops from one continuous cap track. Never claim angular coverage."""
 
-    def __init__(self):
+    def __init__(self, *, preselected: bool = False):
+        self._preselected = preselected
         self._last: _Candidate | None = None
         self._last_time = 0
         self._hits = 0
@@ -160,8 +174,9 @@ class LabelTrack:
             slot //= 2
         return slot
 
-    def update(self, frame: Frame, guide: Box | None):
-        found = _labels(frame.image)
+    def update(self, frame: Frame, guide: Box | None, *, detected=None):
+        found = _labels(frame.image) if detected is None else detected
+        expired = not self._preselected and frame.time_ms - self._last_time > 750
         self.outside = False
         self.box = None
         if guide is not None:
@@ -174,15 +189,17 @@ class LabelTrack:
             self.outside = bool(found and not inside)
             found = inside
         if len(found) != 1:
-            if len(found) > 1 or frame.time_ms - self._last_time > 750:
+            if len(found) > 1 or expired:
                 self._end()
             return
         obj = found[0]
         x, y, w, h = obj.cap
-        if self._last is not None:
+        # With preselected stills, the sampler already matched or excluded
+        # each candidate against the active subject before it reached us.
+        if self._last is not None and detected is None:
             ox, oy, ow, _ = self._last.cap
             if (self._last.color != obj.color or abs(x-ox) > ow or abs(y-oy) > ow or
-                    abs(w/ow-1) > .35 or frame.time_ms - self._last_time > 750):
+                    abs(w/ow-1) > .35 or expired):
                 self._end()
         self._last, self._last_time = obj, frame.time_ms
         self._hits += 1
@@ -212,7 +229,9 @@ class LabelTrack:
         # A registered subject and a partial track must not share observations
         # unless the two were actually seen together at the same position. Use
         # the original OCR witnesses for both outputs, even on a long turn.
-        if max(self._hits, self._longest_hits) < 3:
+        # Sparse capture has already confirmed a subject across three probes.
+        required = 1 if self._preselected else 3
+        if max(self._hits, self._longest_hits) < required:
             return []
         if self._hits > self._longest_hits:
             track, stills = self._best, self._stills

@@ -16,6 +16,7 @@ from .estimates import estimate, validate_profile
 from .flatten import flatten_partial
 from .models import Box, Frame, Image, Observation, Progress, Reconstruction, Region
 from .reading import read_label
+from .sampling import StillSampler
 from .sources import Recorder
 from .vision import Tracker, photo_view
 
@@ -30,17 +31,26 @@ class Session:
     """One attempt, one source and one tube. Call cancel to discard or use a context.
 
     submit() is ordered and single-writer. The caller owns its camera and must
-    release it when the state leaves recording/awaiting_cap, before result().
+    release it when the state leaves armed/recording/awaiting_cap, before result().
     """
 
     def __init__(self, *, marked_cap: bool = False, retain_video: bool = False,
-                 review_recording: bool = False, profile: dict | None = None):
+                 review_recording: bool = False, profile: dict | None = None,
+                 mode: str = "video", auto_start: bool = False, absence_seconds: float = 4.0):
         validate_profile(profile)
+        if mode not in ("video", "stills"):
+            raise ValueError("Choose video or stills capture.")
+        if mode == "video" and (auto_start or absence_seconds != 4.0):
+            raise ValueError("Automatic start and absence timing require stills mode.")
+        if mode == "stills" and retain_video:
+            raise ValueError("Still capture cannot retain a video.")
+        self.mode = mode
+        self._sampler = StillSampler(auto_start, absence_seconds) if mode == "stills" else None
         self._profile = deepcopy(profile)
         self._marked = marked_cap
         self._retain = retain_video
         self._review_recording = review_recording
-        self._tracker = Tracker()
+        self._tracker = Tracker(sparse=self._sampler is not None)
         self._reconstruction: Reconstruction | None = None
         self._saved_capture: CaptureReceipt | None = None
         self._guide: Box | None = None
@@ -74,7 +84,7 @@ class Session:
 
     @property
     def frame_count(self) -> int:
-        """Frames submitted, including views with no readable sidewall."""
+        """Recorded video frames or retained side stills, excluding idle probes."""
         return self._count
 
     @property
@@ -92,7 +102,11 @@ class Session:
         self._started = timestamp()
         self._source = source
         self._fps = fps
-        self._state = "recording"
+        if self._sampler and self._sampler.auto_start:
+            self._state = "armed"
+            self._progress = replace(self._progress, cue="Waiting for one upright tube inside the guide.")
+        else:
+            self._state = "recording"
 
     def _frame(self, image: Image, time_ms: int) -> Frame:
         _image(image)
@@ -109,7 +123,7 @@ class Session:
         frame = Frame(self._count, elapsed, image)
         # Existing files already contain the recording. Re-encode a silent
         # copy only when the caller requests a clip in the export.
-        if self._source == "camera" or self._retain:
+        if self._sampler is None and (self._source == "camera" or self._retain):
             if self._recorder is None:
                 self._scratch = TemporaryDirectory(prefix="tube-video-")
                 self._recording = Path(self._scratch.name) / "capture.mp4"
@@ -120,12 +134,43 @@ class Session:
         return frame
 
     def submit(self, image: Image, time_ms: int, *, guide: Box | None = None) -> Progress:
-        """Guide detection in full-image pixels, preserving the entire recording."""
-        if self._state != "recording":
+        """Submit the current feed frame. Only detected stills advance the still count."""
+        if self._state not in {"armed", "recording"}:
             raise RuntimeError(f"Cannot submit a side view while {self._state}.")
         try:
-            frame = self._frame(image, time_ms)
-            self._progress = self._tracker.update(frame, guide=guide)
+            sampler = self._sampler
+            if sampler is None:
+                frame = self._frame(image, time_ms)
+                self._progress = self._tracker.update(frame, guide=guide)
+            else:
+                _image(image)
+                due = sampler.due(image, time_ms)
+                if self._origin is not None:
+                    self._last = time_ms - self._origin
+                if not due:
+                    return self.progress
+                if sampler.expired(time_ms):
+                    sampler.stop_reason = "absent"
+                    self.stop(f"Tube absent for {sampler.absence_ms/1000:g} s")
+                    return self.progress
+                sight = sampler.probe(image, time_ms, guide)
+                if sight is None:
+                    self._progress = replace(self.progress, box=None, cue=sampler.missing_cue(time_ms))
+                    return self.progress
+                if self._state == "armed":
+                    self._state = "recording"
+                    self._started = timestamp()
+                if self._origin is None:
+                    self._origin = time_ms
+                    self._last = 0
+                frame = Frame(self._count, self._last, image)
+                self._progress = self._tracker.update(frame, guide=guide, sight=sight)
+                if self._progress.lost:
+                    sampler.stop_reason = "identity_changed"
+                    self.stop(self._progress.cue)
+                    return self.progress
+                sampler.keep(frame, sight.box, save_pixels=self._source == "camera")
+                self._count += 1
             cue = self._progress.cue
             self._cues[cue] = self._cues.get(cue, 0) + 1
             if guide != self._guide:
@@ -159,8 +204,12 @@ class Session:
             self._progress = replace(self._progress, cue="Center and refocus the cap markings. Try again.")
             return self.progress
         try:
-            if time_ms is None:
-                self._cap = Frame(self._count, None, image.copy())
+            if time_ms is None or self._sampler is not None:
+                if time_ms is not None:
+                    if type(time_ms) is not int or time_ms <= self._origin + self._last:
+                        raise ValueError("Supply a cap time after the last side view.")
+                    time_ms -= self._origin
+                self._cap = Frame(self._count, time_ms, image.copy())
             else:
                 self._cap = self._frame(image.copy(), time_ms)
             self._finish()
@@ -179,14 +228,21 @@ class Session:
 
     def _finish(self):
         self._close_recording()
+        if self._sampler:
+            self._sampler.stop_reason = "complete"
         self._state = "complete"
         self._reason = "Required views captured. Review the source evidence."
         self._progress = replace(self._progress, cue=self._reason, complete=True)
 
     def stop(self, reason: str = "Operator stopped") -> None:
+        if self._state == "armed":
+            self.cancel()
+            return
         if self._state not in {"recording", "awaiting_cap"}:
             return
         missing = "marked top view missing" if self._state == "awaiting_cap" else self._progress.cue
+        if self._sampler and self._sampler.stop_reason == "absent":
+            missing = "Sidewall incomplete. Review the available stills."
         self._reason = reason if reason == missing else f"{reason} — {missing}"
         self._state = "incomplete"
         self._progress = replace(self._progress, complete=False, cue=self._reason)
@@ -212,16 +268,20 @@ class Session:
 
     def save_capture(self, directory: Path, *, images: str,
                      on_frame: Callable[[int], None] | None = None) -> CaptureReceipt:
-        """After camera stop, save video and images independently of review and OCR."""
-        if self.state not in {"complete", "incomplete"} or self._recording is None:
-            raise RuntimeError("Stop a session with an available recording before saving.")
+        """After camera stop, save stills or video independently of review and OCR."""
+        samples = self._sampler.folder if self._sampler else None
+        if self.state not in {"complete", "incomplete"} or (self._recording is None and samples is None):
+            raise RuntimeError("Stop a session with available camera media before saving.")
         if self._saved_capture is not None:
-            raise RuntimeError(f"Capture already saved to {self._saved_capture.video.parent}")
+            raise RuntimeError(f"Capture already saved to {self._saved_capture.directory}")
         reconstruction = self._reconstruct()
         self._saved_capture = _save_capture(
             directory, self.attempt, self._recording, self._images(reconstruction), images, on_frame,
+            samples=samples,
             context={"attempt": self.attempt, "frames": self._count, "state": self.state,
+                     "mode": self.mode, "stills": self._sampler.metadata() if self._sampler else None,
                      "partial_label": reconstruction.partial_label,
+                     "seam_matched": self._progress.seam, "missing_degrees": self._progress.gaps,
                      "reason": self._reason, "guide_changes": self._guide_changes,
                      "sidewall_fraction": self._progress.coverage, "frame_cues": self._cues},
         )
@@ -271,6 +331,8 @@ class Session:
         except Exception as exc:
             errors["estimates"] = f"Estimation failed ({type(exc).__name__})."
         metadata = {
+            "mode": "photo" if self._source == "photo" else self.mode,
+            "stills": self._sampler.metadata() if self._sampler else None,
             "frames": self._count,
             "first_source_time_ms": self._origin,
             "last_elapsed_ms": self._last if self._count else None,
@@ -306,6 +368,8 @@ class Session:
                 self._scratch.cleanup()
                 self._scratch = None
             self._recording = None
+            if self._sampler:
+                self._sampler.close()
             self._cap = None
             self._tracker = None
             self._reconstruction = None

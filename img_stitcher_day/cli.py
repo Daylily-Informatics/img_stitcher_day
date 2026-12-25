@@ -63,25 +63,31 @@ def _scan(args) -> int:
     if args.cap_image and not args.marked_cap:
         raise ValueError("Declare --marked-cap when supplying --cap-image.")
     with Session(profile=_profile(args), marked_cap=args.marked_cap,
-                 retain_video=args.retain_video) as session:
+                 retain_video=args.retain_video, mode=args.mode, auto_start=args.auto_start,
+                 absence_seconds=args.absence_seconds) as session:
         cue = None
         with Source(camera=args.camera, video=args.video) as source:
             session.start(source="camera" if args.camera is not None else "file", fps=source.fps)
-            while session.state == "recording":
+            while session.state in {"armed", "recording"}:
                 try:
                     pair = source.read()
                 except (OSError, ValueError, cv2.error) as exc:
+                    if session.state == "armed":
+                        raise
                     session.stop(f"Source read failed ({type(exc).__name__})")
                     break
                 if pair is None:
                     session.stop("End of recording")
                     break
-                progress = session.submit(*pair)
+                progress = session.submit(*pair, guide=tuple(args.guide) if args.guide else None)
                 message = f"{progress.coverage:.0%} sidewall. {progress.cue}"
                 if message != cue:
                     print(message, file=sys.stderr)
                     cue = message
 
+        if session.state == "cancelled":
+            print(json.dumps({"capture": "not_started", "reason": "No tube detected."}))
+            return 4
         if session.state == "awaiting_cap":
             if args.cap_image:
                 progress = session.capture_cap(load_photo(args.cap_image), None)
@@ -121,6 +127,13 @@ def main(argv=None) -> int:
     scan.add_argument("--marked-cap", action="store_true", help="Require a separate cap-top image")
     scan.add_argument("--cap-image", type=Path, help="Operator-confirmed photo of this tube's top")
     scan.add_argument("--retain-video", action="store_true", help="Include the silent recording")
+    scan.add_argument("--mode", choices=("video", "stills"), default="video",
+                      help="Record a video or sample overlapping tube stills without an MP4")
+    scan.add_argument("--auto-start", action="store_true", help="Arm stills until a tube appears")
+    scan.add_argument("--absence-seconds", type=float, default=4.0,
+                      help="End still capture after continuous absence (default 4 seconds)")
+    scan.add_argument("--guide", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                      help="Search region in original image pixels")
     photo = sub.add_parser("photo", help="Inspect one view without claiming a full turn")
     photo.set_defaults(handler=_photo)
     photo.add_argument("--image", required=True, type=Path)

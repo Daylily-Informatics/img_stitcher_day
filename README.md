@@ -21,7 +21,25 @@ For a headless installation use `python -m pip install -e .`. For both desktop a
 
 ## Capture and review
 
-1. Open **Camera storage…** before the first recording. Select **MP4 and every recorded frame as PNG**, **Choose folder…**, then **Save settings**. Use an existing private folder with space for full-frame images. The viewer remembers this choice. You can change it before another capture.
+### Random stills
+
+Use this mode to collect separate views of a tube without recording an MP4. It is useful when you can turn the tube back and forth but cannot maintain a continuous roll.
+
+1. Select **Random stills** under **Capture mode**. Under **Camera storage…**, choose a private output folder and an image policy, or temporary storage.
+2. For automatic capture, check **Start when a tube appears**, set **Stop after tube absent** (default 4.0 seconds), then choose **Open and arm camera**. Position the guide before bringing the tube into view. For manual start, leave the checkbox clear, choose **Open camera preview**, adjust the guide, then select **Start stills**.
+3. Show one upright tube inside the guide. Leave space around both ends. Turn it so that each new view overlaps print seen earlier. Watch the still count and the missing angles. You can reverse direction and revisit areas with glare.
+4. Side capture ends as soon as the whole modeled surface is readable and the ends match. A marked cap still requires the separate confirmed top view. If detection drops out, the viewer shows a countdown. Bringing the same tube back before time expires resumes sampling. Expiry ends the attempt as incomplete and runs analysis on the available evidence. **Stop and review** also ends a partial attempt. Stopping while armed returns to idle without a capture.
+5. Review tube type, contents, fill and specimen suggestions above the OCR lines. Select a field for its evidence and limitations. A partial label can support text recognition even if the liquid surface is hidden. An incomplete result can be exported as a draft.
+
+Choose **Sample stills from video…** to apply the mode to a local clip. File input searches the full image in the viewer. Use the CLI to select a specific area. The source file stays unchanged. Export the result to keep the selected views and readings.
+
+The sampler draws the next interval between 75 and 145 ms in source time. It starts saving crops after three consistent observations and ignores idle frames. A new view can match a previously placed angle in either direction. Two independent overlaps separated by one circumference establish the seam. All 36 × 12 sidewall tiles must also have readable source pixels. Repeated angles, elapsed time and the number of photos cannot complete a wrap. A label alone cannot prove full coverage. Brief mismatches are excluded. A substantial change in an established body or cap can terminate the attempt to avoid mixing subjects. Do not exchange tubes within a capture.
+
+The timer measures continuous absence from the first unsuccessful probe after capture begins. Occlusion, motion blur, multiple tubes and leaving the guide can all cause a missed detection. Processing times depend on the camera, image size and number of views. Stitching and OCR can still take time after the camera closes.
+
+### Video
+
+1. Open **Camera storage…** before the first recording. Select **Every frame as PNG • MP4 in video mode**, **Choose folder…**, then **Save settings**. Use an existing private folder with space for full-frame images. The viewer remembers this choice. You can change it before another capture.
 2. Choose the camera index, mark **The cap has markings** if needed, and select a calibration profile only if it applies. Choose **Open camera preview**. Grant access to the launching app when prompted. On macOS use System Settings → Privacy & Security → Camera. Preview alone records nothing.
 3. Place one upright tube against a plain contrasting background. Drag inside the guide to move it. Drag any corner or edge to resize it independently in width and height. Leave a little space around the sides, cap and base. Adjust in preview or while recording. Release the pointer to apply the new search area. **Reset guide** restores the centered box. The MP4 and frame images include everything visible in the camera, including the background.
 4. Select **Start recording** and rotate slowly. **REC** shows elapsed time and frame count. **Readable sidewall** can stay at 0% while recording. Amber spans mark missing angles. Follow the seam cue even at 100% coverage. Keep fingers clear of the label. A marked cap requires confirmation of the same tube and a focused top view.
@@ -57,6 +75,10 @@ The viewer and configuration command share the private JSON file `$HOME/.config/
 tube-scan configure --output "$PRIVATE_OUTPUT" --images frames
 ```
 
+**Random stills** uses the configured folder without creating a video. With **Every frame**, the camera saves one detected region per sample as a PNG under `frames`. With **Selected evidence**, it saves the selected views and crops. Both include available panoramas, partial sections, their contributing views and capture metadata. Temporary camera stills remain available through review via **Save stills…**. Export the scan separately to keep the readings. Mode, trigger and timeout are per-window choices. Only the storage policy and directory persist after closing.
+
+For **Video** the storage choices work as follows.
+
 * **frames** creates a new `tube-<attempt>` directory per recording. It contains `capture.mp4`, one full-frame PNG per decoded MP4 frame in the `frames` directory starting with `frame-0.png`, and `panorama.png` and `cap.png` when available. PNGs preserve the decoded video pixels, including any video compression. The frame index matches the zero-based evidence index. This mode can consume substantial disk space.
 * **evidence** saves the MP4 and only the available panorama, cap, selected tube views and evidence crops. A missing tube can produce a video without images.
 * **Temporary only** or `tube-scan configure --temporary` keeps the clip temporary through review. Choose **Stop and review**, then **Save video…** for an independent MP4. A separate scan export can also include the video. Leaving review removes the temporary clip.
@@ -68,11 +90,15 @@ Use an existing private output directory. The variables below stand for explicit
 ```sh
 tube-scan scan --video "$CLIP" --output "$PRIVATE_OUTPUT"
 tube-scan scan --camera 0 --output "$PRIVATE_OUTPUT"
+tube-scan scan --camera 0 --mode stills --auto-start --absence-seconds 4 --output "$PRIVATE_OUTPUT"
+tube-scan scan --video "$CLIP" --mode stills --guide "$X" "$Y" "$WIDTH" "$HEIGHT" --output "$PRIVATE_OUTPUT"
 tube-scan scan --video "$CLIP" --marked-cap --cap-image "$TOP" --output "$PRIVATE_OUTPUT"
 tube-scan photo --image "$PHOTO" --output "$PRIVATE_OUTPUT"
 ```
 
 Add `--profile-json` with a local profile path where appropriate. Add `--retain-video` to a scan only when recording retention is permitted. Each capture has a new UUID. The CLI prints a summary with the manifest location and no decoded label values. A CLI export is a draft. An incomplete camera turn or file ends with exit code 4. A single-photo request returns 0 after processing and retains the incomplete state in its manifest. Code 5 means a completed analysis request had channel errors. Code 1 represents an operation failure, 2 invalid arguments and 130 cancellation. Unknown measurements alone are valid outcomes.
+
+In stills mode, `--auto-start` waits for a tube and `--absence-seconds` sets the positive timeout after detection. `--guide` takes left, top, width and height in original image pixels. Omit it to search the image. An armed clip ending before a tube appears returns code 4 with `capture` set to `not_started` and no draft. Stills mode excludes `--retain-video`.
 
 ## Python interface
 
@@ -108,6 +134,12 @@ Calling `session.save_capture(...)` or `session.result()` computes any partial s
 
 Use `Session(review_recording=True)` and `start(source="camera")` to hold the temporary video through review. Once the camera closes, call `session.save_capture(output, images="frames")` before `result()` for automatic storage independent of OCR. The receipt provides `video` and `image_count`. Supply `on_frame` for extraction progress. When `result.has_recording` is true, `result.save_video(directory)` saves the recording independently, including after a scan-only export. `result.set_include_recording(True)` and `result.set_include_recording(False)` control the copy inside a scan export. The initial choice comes from `retain_video`. The session owns temporary media until cancellation or context exit.
 
+### Still capture in Python
+
+Use `Session(mode="stills", auto_start=True, absence_seconds=4.0)`. Start the session with the actual input source, then call `submit(image, time_ms, guide=box)` while `session.state in {"armed", "recording"}`. The library schedules samples. Supply all incoming frames with their real timestamps. In manual mode the state begins at `recording`. The absence timer starts only after a subject has been acquired. Stopping in `armed` cancels the session without a result. Release the source before analysis and handle any marked top separately.
+
+`frame_count` counts retained side views in this mode. In `result.metadata["stills"]`, each sample records its index, crop box, zero-based input frame, source time and time relative to the first retained still. The record also includes the trigger setting, absence duration, source frame count and stop reason. Call `session.save_capture(output, images="frames")` for the original camera crops after stopping. The receipt has a `directory`, `image_count` and a null `video`. Scan exports retain selected evidence, including source regions, independently of the camera folder.
+
 ### Evidence and retention
 
 The bundle contains `result.json` (schema `img_stitcher_day.capture/1`), available PNG images and optional silent `capture.mp4`. Keep the whole bundle together. The attempt ID is a local identifier. No guessing of external service identifiers or access rights is involved.
@@ -120,7 +152,9 @@ The bundle contains `result.json` (schema `img_stitcher_day.capture/1`), availab
 
 ### Tube and fill profiles
 
-The optical rules look for printed product names and cap, body, shape and color cues. They can suggest supported families including EDTA, citrate, heparin, serum separator, saliva and buccal collection tubes. A cap color alone cannot establish contents. The specimen suggestion requires compatible visible evidence and explicit specimen wording. Ambiguity is reported as unknown. Full details are in the observation record.
+Printed tube cues cover K2 EDTA, K3 EDTA, sodium citrate, lithium heparin, sodium heparin, serum separator (SST), plasma separator (PST), cell-free DNA collection, no additive, plain serum, saliva collection, Mawi ISD-T-250 and 1.5 mL microtubes. Vacutainer can be reported as a product name when the additive is unresolved. A selected visual profile may match the cap color and proportions. Unrecognized types return `unknown` with a null value. Multiple printed families return `conflict`. These cues are experimental.
+
+Cap color alone cannot establish contents. The specimen suggestion requires compatible visible evidence and explicit specimen wording. Fill height can be estimated from a visible surface. Volume requires calibration and volume percentage also requires a defined reference. A hidden level remains unknown.
 
 For a calibrated tube, pass a JSON object with measured values for the exact tube and setup. There is no bundled manufacturer calibration. The accepted keys are:
 

@@ -35,8 +35,9 @@ def _save_video(recording: Path, target: Path) -> Path:
 
 @dataclass(frozen=True)
 class CaptureReceipt:
-    video: Path
+    video: Path | None
     image_count: int
+    directory: Path
 
 
 def _write_image(target: Path, image: Image) -> None:
@@ -44,9 +45,10 @@ def _write_image(target: Path, image: Image) -> None:
         raise OSError(f"Cannot save image to {target}")
 
 
-def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[str, Image],
-                  mode: str, on_frame: Callable[[int], None] | None, *, context: dict) -> CaptureReceipt:
-    """Publish video and stills together without a scan acceptance or OCR prerequisite."""
+def _save_capture(directory: Path, attempt: str, recording: Path | None, images: dict[str, Image],
+                  mode: str, on_frame: Callable[[int], None] | None, *, context: dict,
+                  samples: Path | None = None) -> CaptureReceipt:
+    """Publish camera media without a scan acceptance or OCR prerequisite."""
     if mode not in {"frames", "evidence"}:
         raise ValueError("Select frames or evidence for saved images.")
     root = Path(directory).expanduser().absolute()
@@ -55,11 +57,22 @@ def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[s
     with tempfile.TemporaryDirectory(prefix=".tube-", dir=root) as work:
         stage = Path(work) / "capture"
         stage.mkdir(mode=0o700)
-        _save_video(recording, stage / "capture.mp4")
+        if recording is not None:
+            _save_video(recording, stage / "capture.mp4")
+        if samples is not None and mode == "frames":
+            frames = stage / "frames"
+            frames.mkdir(mode=0o700)
+            for sample in context["stills"]["samples"]:
+                name = f"frame-{sample['frame']}.png"
+                shutil.copyfile(samples / name, frames / name)
+                sample["image"] = f"frames/{name}"
+                count += 1
+                if on_frame is not None:
+                    on_frame(count)
         (stage / "capture.json").write_text(
             json.dumps(context, indent=2, allow_nan=False) + "\n", encoding="utf-8",
         )
-        if mode == "frames":
+        if mode == "frames" and recording is not None:
             frames = stage / "frames"
             frames.mkdir(mode=0o700)
             # Extract the exact recorded sequence after stop, off the capture loop.
@@ -76,11 +89,11 @@ def _save_capture(directory: Path, attempt: str, recording: Path, images: dict[s
                 selected.add(section["image"])
                 selected.update(source["image"] for source in section["sources"])
         for name, image in images.items():
-            if mode == "evidence" or name in selected:
+            if mode == "evidence" or name in selected or (samples and name.startswith(("view_", "label_"))):
                 _write_image(stage / f"{name}.png", image)
                 count += 1
         stage.rename(target)
-    return CaptureReceipt(target / "capture.mp4", count)
+    return CaptureReceipt(target / "capture.mp4" if recording is not None else None, count, target)
 
 
 @dataclass

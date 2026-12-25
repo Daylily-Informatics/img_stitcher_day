@@ -6,13 +6,14 @@ coverage. Angles are relative to the first usable view, not camera calibration.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 
 import cv2
 import numpy as np
 
-from .label_views import LabelTrack
+from .label_views import LabelTrack, _Candidate, labels_in_guide
+from .still_angles import StillAngles
 from .models import Box, Frame, Image, Patch, Progress, Reconstruction, Region, TubeStill, View
 
 _COLUMNS, _ROWS = 36, 12  # one cell spans 10 degrees and 1/12 of the sidewall
@@ -158,6 +159,58 @@ def _tubes(image: Image, *, area: Box | None = None) -> list[_Tube]:
     return unique
 
 
+def _in_guide(image: Image, guide: Box | None, area: Box) -> list[_Tube]:
+    if guide is None:
+        return _tubes(image)
+    gx, gy, gw, gh = guide
+    return [t for t in _tubes(image, area=area)
+            if gx <= t.cx < gx + gw and gy <= (t.top+t.bottom)/2 < gy + gh]
+
+
+@dataclass(frozen=True)
+class Sight:
+    """One unambiguous object, with distinct full-body and label evidence."""
+    box: Box
+    tube: _Tube | None
+    label: _Candidate | None
+
+
+def locate_still(image: Image, guide: Box | None) -> Sight | None:
+    """A visible cap/label pair may trigger capture even when the base is hidden."""
+    area = _search_area(image, guide)
+    h, w = image.shape[:2]
+    gx, gy, gw, gh = guide if guide is not None else (0, 0, w, h)
+    labels = labels_in_guide(image, guide)
+    if len(labels) > 1:
+        return None
+    label = labels[0] if labels else None
+    bodies = []
+    for tube in _in_guide(image, guide, area):
+        radius = (tube.diameter + abs(tube.slope)*tube.height) / 2
+        if (tube.diameter < 40 or tube.top <= 0 or tube.bottom >= h or
+                tube.top < gy or tube.bottom > gy+gh or tube.cx-radius < gx or
+                tube.cx+radius > gx+gw or tube.cx-radius <= 0 or tube.cx+radius >= w):
+            continue
+        if guide is None and (tube.height < .55*h or tube.top < .015*h or tube.bottom > .985*h):
+            continue
+        left, top, width, height = tube.box
+        x = max(left, gx)
+        bodies.append(replace(tube, box=(x, top, min(left+width, gx+gw)-x, height)))
+    if len(bodies) > 1:
+        return None
+    if bodies:
+        body = bodies[0]
+        if label:
+            x, y, width, height = label.box
+            if (abs(x+width/2-body.cx) > .6*body.diameter
+                    or not body.top <= y+height/2 < body.bottom):
+                return None
+        return Sight(body.box, body, label)
+    if label:
+        return Sight(label.box, None, label)
+    return None
+
+
 def photo_view(image: Image) -> View:
     """Extract one unwarped view without claiming a turn or inventing a timestamp."""
     candidates = _tubes(image)
@@ -267,7 +320,7 @@ class Tracker:
     A terminal Progress.lost requires a fresh Tracker for the next tube.
     """
 
-    def __init__(self):
+    def __init__(self, *, sparse=False):
         self._width = self._height = 0
         self._panorama: Image | None = None
         self._pose: _Anchor | None = None
@@ -283,7 +336,10 @@ class Tracker:
         self._pieces: dict[tuple[int, int], _Piece] = {}
         self._views: dict[int, tuple[float, View]] = {}
         self._stills: dict[int, tuple[float, TubeStill]] = {}
-        self._labels = LabelTrack()
+        self._sparse = sparse
+        self._angles: StillAngles | None = None
+        self._labels = LabelTrack(preselected=sparse)
+        self._unregistered: dict[int, tuple[float, View]] = {}
 
     def _progress(self, cue: str, box: Box | None = None) -> Progress:
         covered = self._scores > 0
@@ -413,7 +469,8 @@ class Tracker:
                 self._stills[still_slot] = (quality, view)
         return blur, occluded
 
-    def update(self, frame: Frame, *, guide: Box | None = None) -> Progress:
+    def update(self, frame: Frame, *, guide: Box | None = None,
+               sight: Sight | None = None) -> Progress:
         """Limit detection to an optional movable (x, y, width, height) guide.
 
         The guide and every reported location use original frame pixels.
@@ -423,19 +480,20 @@ class Tracker:
         area = _search_area(image, guide)
         if self._lost:
             return self._reject()
-        self._labels.update(frame, guide)
-        h, w = image.shape[:2]
-        if guide is None:
-            tubes = _tubes(image)
+        if sight is not None:
+            tubes = [sight.tube] if sight.tube else []
         else:
+            self._labels.update(frame, guide)
+            tubes = _in_guide(image, guide, area)
+        h, w = image.shape[:2]
+        if guide is not None:
             gx, gy, gw, gh = map(int, guide)
-            # Background padding may contain another object. Only candidates
-            # in the selected area can contribute or cause an ambiguity.
-            tubes = [t for t in _tubes(image, area=area)
-                     if gx <= t.cx < gx + gw and gy <= (t.top + t.bottom) / 2 < gy + gh]
         if len(tubes) > 1:
             return self._pause("Show only the original tube in the frame.")
         if not tubes:
+            if sight is not None:
+                self._labels.update(frame, guide, detected=[sight.label])
+                return self._pause("Label visible. Show the base and both edges for full coverage.", sight.box)
             if guide is not None:
                 return self._pause("Fit the guide around one upright tube against a plain background.")
             return self._pause("Center one upright tube against a plain contrasting background.")
@@ -453,7 +511,7 @@ class Tracker:
                 return self._pause("Expand or move the guide to include the whole tube.", tube.box)
         if (guide is None and tube.height < .55*h) or tube.diameter < 40:
             return self._pause("Move closer and keep both ends visible.", tube.box)
-        if guide is None and abs(tube.cx - w/2) > .17*w:
+        if sight is None and guide is None and abs(tube.cx - w/2) > .17*w:
             return self._pause("Center the tube in the guide.", tube.box)
 
         # Gross silhouette or cap discontinuity invalidates this attempt.
@@ -477,13 +535,36 @@ class Tracker:
             if guide != self._guide:
                 self._paused = True  # require a strong match to existing print
 
-        if self._pose is None:
+        if sight is not None:
+            self._labels.update(frame, guide, detected=[sight.label] if sight.label else [])
+        if self._panorama is None:
             self._width = _COLUMNS * max(5, round(np.pi * d / _COLUMNS))
             self._height = _ROWS * round(.85 * tube.height / _ROWS)
         xm, ym = _band_map(tube, self._width, self._height)
-        signal = _signal(cv2.remap(image, xm, ym, cv2.INTER_LINEAR))
-        position = self._register(signal)
+        band = cv2.remap(image, xm, ym, cv2.INTER_LINEAR)
+        if self._sparse:
+            if self._panorama is None:
+                self._angles = StillAngles(self._width, self._height)
+            position = self._angles.register(band)
+            self._seam = self._angles.seam
+        else:
+            position = self._register(_signal(band))
         if position is None:
+            if self._sparse:
+                # A clear outline can support liquid estimation even with
+                # too little print to determine its angular position.
+                if self._tube is None:
+                    self._tube, self._cap = tube, color
+                slot = frame.time_ms // 500
+                sharpness = float(cv2.Laplacian(band, cv2.CV_32F).var())
+                if slot not in self._unregistered or sharpness > self._unregistered[slot][0]:
+                    x, y, width, height = tube.box
+                    crop = image[y:y+height, x:x+width].copy()
+                    view = View(frame.index, frame.time_ms, crop, tube.box)
+                    self._unregistered[slot] = sharpness, view
+                    if len(self._unregistered) > 8:
+                        del self._unregistered[min(self._unregistered, key=lambda i: self._unregistered[i][0])]
+                return self._pause("Show sharp print overlapping a previous still.", tube.box)
             if self._pose is None:
                 return self._pause("Face clear, distinctive print toward the camera.", tube.box)
             return self._pause("Turn back slowly to the last clear label area.", tube.box)
@@ -520,6 +601,8 @@ class Tracker:
             source = Region(key, (0, 0, w, h), piece.frame, piece.time_ms)
             patches.append(Patch((col*cw, row*ch, cw, ch), source, (piece.x, piece.y, w, h)))
         views = [v for _, v in self._views.values()]
+        if self._sparse and not views:
+            views = [v for _, v in self._unregistered.values()]
         # Use one identity-bound sequence for a stitch. These geometries are
         # estimated differently and must not be concatenated across tracks.
         measured = sorted((v for _, v in self._stills.values()), key=lambda v: v.index)

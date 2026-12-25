@@ -25,7 +25,8 @@ class CaptureJob(QThread):
 
     def __init__(self, camera: int | None, video: Path | None, marked: bool,
                  retain: bool, profile: Path | None, photo: Path | None = None,
-                 settings: CaptureSettings | None = None):
+                 settings: CaptureSettings | None = None, *, mode: str = "video",
+                 auto_start: bool = False, absence_seconds: float = 4.0):
         super().__init__()
         self.camera = camera
         self.video = video
@@ -34,6 +35,10 @@ class CaptureJob(QThread):
         self.retain = retain
         self.profile = profile
         self.settings = settings
+        self.mode = mode
+        self.auto_start = auto_start
+        self.absence_seconds = absence_seconds
+        self.ended_without_tube = False
         self.receipt: CaptureReceipt | None = None
         self.save_error = ""
         self._calibration: dict | None = None
@@ -99,6 +104,8 @@ class CaptureJob(QThread):
         """Run on the GUI thread before transferring capture to the worker."""
         if self.camera is not None and self.settings is None:
             raise ValueError("Configure camera storage before opening the preview.")
+        if self.mode == "stills" and self.retain:
+            raise ValueError("A stills capture cannot include a video recording.")
         if self.profile is not None:
             profile = json.loads(self.profile.read_text(encoding="utf-8"))
             if not isinstance(profile, dict):
@@ -124,14 +131,18 @@ class CaptureJob(QThread):
         else:
             source = Source(camera=self.camera, video=self.video)
         try:
-            if live:
+            if live and self.auto_start:
+                # The GUI commits the guide in source pixels from the first preview
+                # frame, then signals record_requested. No unbounded frame can arm it.
+                self.stage_changed.emit("aligning", "Setting the detection area from the camera guide…")
+            elif live:
                 self.stage_changed.emit("preview", "Fit the guide around one upright tube. "
                                         "Leave a little space around the cap, walls and base.")
             while not self.stop_requested.is_set():
                 try:
                     pair = source.read()
                 except Exception:
-                    if self.session is None:
+                    if self.session is None or self.session.state == "armed":
                         raise
                     self.session.stop("Camera read failed" if live else "Video read failed")
                     break
@@ -148,8 +159,15 @@ class CaptureJob(QThread):
                         self._publish(frame)
                         continue
                     self.session = Session(marked_cap=self.marked, retain_video=self.retain,
-                                           review_recording=live, profile=profile)
+                                           review_recording=live and self.mode == "video",
+                                           profile=profile, mode=self.mode,
+                                           auto_start=self.auto_start, absence_seconds=self.absence_seconds)
                     self.session.start(source="camera" if live else "file", fps=source.fps)
+                    if self.session.state == "armed":
+                        self.stage_changed.emit("armed", "Waiting for one tube inside the guide."
+                                                if live else "Looking for one tube in the video.")
+                    elif self.mode == "stills":
+                        self.stage_changed.emit("recording", "Rotate the tube slowly for clear stills.")
                 if self.session.state == "awaiting_cap":
                     if not self.top_requested.is_set():
                         self._publish(frame, top=True)
@@ -160,15 +178,17 @@ class CaptureJob(QThread):
                 else:
                     with self._lock:
                         guide = self._guide
+                    armed = self.session.state == "armed"
                     status = self.session.submit(frame, time_ms, guide=guide)
-                    if self.session.frame_count == 1:
+                    if ((armed and self.session.state == "recording") or
+                            (self.mode == "video" and self.session.frame_count == 1)):
                         self.stage_changed.emit("recording", status.cue)
                     self._publish(frame, status)
                 if self.session.state == "awaiting_cap":
                     if not live:
                         break
                     self.stage_changed.emit("top", status.cue)
-                elif self.session.state != "recording":
+                elif self.session.state not in {"armed", "recording"}:
                     break
         finally:
             source.close()
@@ -178,17 +198,21 @@ class CaptureJob(QThread):
             self._cap_from_still()
         if self.discard_requested.is_set():
             return
-        if self.session.state in {"recording", "awaiting_cap"}:
+        if self.session.state in {"armed", "recording", "awaiting_cap"}:
             self.session.stop()
+        if self.session.state == "cancelled":
+            self.ended_without_tube = True
+            return
         cue = "Reading the label and estimating visible contents."
-        if live and self.settings.output is not None:
-            self.stage_changed.emit("saving", f"Saving video and images to {self.settings.output}")
+        if live and self.settings.output is not None and self.session.frame_count:
+            content = "stills" if self.mode == "stills" else "video and images"
+            self.stage_changed.emit("saving", f"Saving {content} to {self.settings.output}")
             try:
                 self.receipt = self.session.save_capture(
                     self.settings.output, images=self.settings.images,
                     on_frame=lambda count: self.frame_saved.emit(count, self.session.frame_count),
                 )
-                cue = f"Saved to {self.receipt.video.parent}. {cue}"
+                cue = f"Saved to {self.receipt.directory}. {cue}"
             except Exception as exc:
                 # Keep the session alive for an explicit retry from review.
                 self.save_error = str(exc) or type(exc).__name__
@@ -202,7 +226,8 @@ class CaptureJob(QThread):
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
             if self.receipt is not None:
-                self.error += f" Video and {self.receipt.image_count} images saved in {self.receipt.video.parent}."
+                video = "video and " if self.receipt.video is not None else ""
+                self.error += f" Saved {video}{self.receipt.image_count} images in {self.receipt.directory}."
         finally:
             if self.session is not None and (self.discard_requested.is_set() or self.error):
                 try:
@@ -242,8 +267,12 @@ class RetrySaveJob(QThread):
 
     def run(self):
         try:
+            # An explicit save of temporary stills should keep the captured
+            # regions. Temporary storage has no automatic image policy.
+            images = ("frames" if self.job.mode == "stills" and self.job.settings.output is None
+                      else self.job.settings.images)
             self.job.receipt = self.job.session.save_capture(
-                self.directory, images=self.job.settings.images)
+                self.directory, images=images)
             self.job.save_error = ""
         except Exception as exc:
             self.error = self.job.save_error = str(exc) or type(exc).__name__
